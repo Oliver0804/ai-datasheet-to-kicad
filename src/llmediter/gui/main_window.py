@@ -19,7 +19,11 @@ from PySide6.QtWidgets import (
 )
 
 from llmediter.core.models import AIProviderConfig, ComponentData, GenerationResult
-from llmediter.generators.footprint_gen import build_component_with_pads, generate_footprint
+from llmediter.generators.footprint_gen import (
+    FootprintTuning,
+    build_component_with_pads,
+    generate_footprint,
+)
 from llmediter.generators.symbol_gen import generate_symbol
 from llmediter.gui.footprint_panel import FootprintPanel
 from llmediter.gui.pdf_panel import PdfPanel
@@ -54,11 +58,14 @@ class MainWindow(QMainWindow):
         self._ai_config: AIProviderConfig = _load_settings()
         self._renderer = KicadRenderer()
         self._last_result: GenerationResult | None = None
+        self._current_component: ComponentData | None = None
+        self._footprint_tuning = FootprintTuning()
 
         self._setup_toolbar()
         self._setup_panels()
         self._setup_statusbar()
         self._update_provider_status()
+        self._fp_panel.tuning_changed.connect(self._on_footprint_tuning_changed)
 
     @property
     def pdf_panel(self) -> PdfPanel:
@@ -165,22 +172,29 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle(f"LLMediter — {component.part_number}")
         self._status_package.setText(f"{component.part_number} | {component.package_type}")
+        self._current_component = component
+        self._footprint_tuning = FootprintTuning()
+        self._fp_panel.set_tuning(self._footprint_tuning)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             # Generate footprint
-            fp_path = generate_footprint(component, tmpdir)
+            fp_path = generate_footprint(component, tmpdir, tuning=self._footprint_tuning)
 
             # Generate symbol
             sym_path = generate_symbol(component, tmpdir)
 
             # Validate
-            component_with_pads = build_component_with_pads(component)
+            component_with_pads = build_component_with_pads(
+                component,
+                tuning=self._footprint_tuning,
+            )
             fp_issues = validate_footprint(component_with_pads)
             sym_issues = validate_symbol(component)
             all_issues = fp_issues + sym_issues
 
             has_errors = any(i.level == "error" for i in all_issues)
             self._status_dfm.setText("DFM: FAIL" if has_errors else "DFM: PASS")
+            self._fp_panel.set_pad_numbers([p.number for p in component_with_pads.pads])
 
             # Render and display
             if self._renderer.is_available():
@@ -207,6 +221,47 @@ class MainWindow(QMainWindow):
             )
             self._export_action.setEnabled(True)
 
+    def _on_footprint_tuning_changed(self, tuning: FootprintTuning) -> None:
+        """Apply interactive footprint tuning and refresh footprint preview."""
+        self._footprint_tuning = FootprintTuning(
+            all_pad_scale=tuning.all_pad_scale,
+            per_pad_scale=dict(tuning.per_pad_scale),
+            silk_scale=tuning.silk_scale,
+            fab_scale=tuning.fab_scale,
+            courtyard_scale=tuning.courtyard_scale,
+        )
+        component = self._current_component
+        if component is None:
+            return
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fp_path = generate_footprint(component, tmpdir, tuning=self._footprint_tuning)
+            component_with_pads = build_component_with_pads(
+                component,
+                tuning=self._footprint_tuning,
+            )
+            fp_issues = validate_footprint(component_with_pads)
+            sym_issues = validate_symbol(component)
+            all_issues = fp_issues + sym_issues
+            has_errors = any(i.level == "error" for i in all_issues)
+            self._status_dfm.setText("DFM: FAIL" if has_errors else "DFM: PASS")
+            self._fp_panel.set_pad_numbers([p.number for p in component_with_pads.pads])
+
+            if self._renderer.is_available():
+                try:
+                    fp_svg = self._renderer.render_footprint_svg(fp_path)
+                    self._fp_panel.load_svg(fp_svg)
+                except Exception as e:
+                    logger.warning(f"Footprint re-render after tuning failed: {e}")
+
+            if self._last_result is not None:
+                self._last_result = GenerationResult(
+                    component=component,
+                    symbol_path=self._last_result.symbol_path,
+                    footprint_path=fp_path,
+                    issues=all_issues,
+                )
+
     def _on_settings(self) -> None:
         dialog = SettingsDialog(self)
         if dialog.exec() == SettingsDialog.DialogCode.Accepted:
@@ -229,7 +284,11 @@ class MainWindow(QMainWindow):
 
         try:
             component = self._last_result.component
-            fp_path = generate_footprint(component, target_dir)
+            fp_path = generate_footprint(
+                component,
+                target_dir,
+                tuning=self._footprint_tuning,
+            )
             sym_path = generate_symbol(component, target_dir)
             QMessageBox.information(
                 self, "Export Complete",

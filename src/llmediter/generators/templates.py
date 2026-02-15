@@ -44,21 +44,28 @@ def format_footprint(
     body_width: float,
     body_height: float,
     courtyard_margin: float = 0.25,
+    silk_scale: float = 1.0,
+    fab_scale: float = 1.0,
+    courtyard_scale: float = 1.0,
 ) -> str:
     """Generate a complete .kicad_mod footprint file."""
     pad_lines = "\n".join(format_pad(pad) for pad in pads)
 
+    silk_scale = max(0.2, min(5.0, float(silk_scale)))
+    fab_scale = max(0.2, min(5.0, float(fab_scale)))
+    courtyard_scale = max(0.2, min(5.0, float(courtyard_scale)))
+
     # Courtyard rectangle
-    cx = body_width / 2 + courtyard_margin
-    cy = body_height / 2 + courtyard_margin
+    cx = (body_width / 2 + courtyard_margin) * courtyard_scale
+    cy = (body_height / 2 + courtyard_margin) * courtyard_scale
 
     # Silkscreen rectangle (slightly inside courtyard)
-    sx = body_width / 2 + 0.15
-    sy = body_height / 2 + 0.15
+    sx = (body_width / 2 + 0.15) * silk_scale
+    sy = (body_height / 2 + 0.15) * silk_scale
 
     # Fabrication rectangle
-    fx = body_width / 2
-    fy = body_height / 2
+    fx = (body_width / 2) * fab_scale
+    fy = (body_height / 2) * fab_scale
 
     return f"""(footprint "{name}"
   (version 20240108)

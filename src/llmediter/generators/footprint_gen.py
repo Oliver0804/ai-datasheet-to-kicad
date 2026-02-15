@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -17,15 +18,56 @@ from llmediter.generators.ipc_rules import calculate_land_pattern, DENSITY_NOMIN
 from llmediter.generators.templates import format_footprint
 
 
-def build_component_with_pads(component: ComponentData) -> ComponentData:
+@dataclass
+class FootprintTuning:
+    """Interactive footprint tuning values for fine adjustment."""
+
+    all_pad_scale: float = 1.0
+    per_pad_scale: dict[str, float] = field(default_factory=dict)
+    silk_scale: float = 1.0
+    fab_scale: float = 1.0
+    courtyard_scale: float = 1.0
+
+
+def _clamp_scale(value: float, min_value: float = 0.2, max_value: float = 5.0) -> float:
+    return max(min_value, min(max_value, float(value)))
+
+
+def normalize_tuning(tuning: FootprintTuning | None) -> FootprintTuning:
+    """Return a safe tuning object with bounded scales."""
+    if tuning is None:
+        return FootprintTuning()
+    return FootprintTuning(
+        all_pad_scale=_clamp_scale(tuning.all_pad_scale),
+        per_pad_scale={
+            str(num): _clamp_scale(scale)
+            for num, scale in tuning.per_pad_scale.items()
+            if scale and scale > 0
+        },
+        silk_scale=_clamp_scale(tuning.silk_scale),
+        fab_scale=_clamp_scale(tuning.fab_scale),
+        courtyard_scale=_clamp_scale(tuning.courtyard_scale),
+    )
+
+
+def build_component_with_pads(
+    component: ComponentData, tuning: FootprintTuning | None = None
+) -> ComponentData:
     """Return a copy of component with generated pads populated."""
+    normalized = normalize_tuning(tuning)
     pads = _calculate_pads(component)
+    pads = _apply_pad_tuning(pads, normalized)
     return component.model_copy(update={"pads": pads})
 
 
-def generate_footprint(component: ComponentData, output_dir: str) -> str:
+def generate_footprint(
+    component: ComponentData,
+    output_dir: str,
+    tuning: FootprintTuning | None = None,
+) -> str:
     """Generate a .kicad_mod file. Returns the output file path."""
-    component_with_pads = build_component_with_pads(component)
+    normalized = normalize_tuning(tuning)
+    component_with_pads = build_component_with_pads(component, normalized)
     pads = component_with_pads.pads
 
     land = calculate_land_pattern(
@@ -49,6 +91,9 @@ def generate_footprint(component: ComponentData, output_dir: str) -> str:
         body_width=body_w,
         body_height=body_h,
         courtyard_margin=land.courtyard_margin,
+        silk_scale=normalized.silk_scale,
+        fab_scale=normalized.fab_scale,
+        courtyard_scale=normalized.courtyard_scale,
     )
 
     output_path = Path(output_dir)
@@ -58,6 +103,19 @@ def generate_footprint(component: ComponentData, output_dir: str) -> str:
     file_path.write_text(content, encoding="utf-8")
 
     return str(file_path)
+
+
+def _apply_pad_tuning(pads: list[PadInfo], tuning: FootprintTuning) -> list[PadInfo]:
+    """Apply global and per-pad scaling to generated pads."""
+    tuned: list[PadInfo] = []
+    for pad in pads:
+        per_scale = tuning.per_pad_scale.get(pad.number, 1.0)
+        scale = _clamp_scale(tuning.all_pad_scale * per_scale)
+        tuned.append(pad.model_copy(update={
+            "width": round(pad.width * scale, 4),
+            "height": round(pad.height * scale, 4),
+        }))
+    return tuned
 
 
 def _calculate_pads(component: ComponentData) -> list[PadInfo]:

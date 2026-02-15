@@ -1,5 +1,6 @@
 """Tests for footprint generator."""
 
+import re
 import tempfile
 from pathlib import Path
 
@@ -12,7 +13,12 @@ from llmediter.core.models import (
     PinInfo,
     PinType,
 )
-from llmediter.generators.footprint_gen import generate_footprint, _calculate_pads
+from llmediter.generators.footprint_gen import (
+    FootprintTuning,
+    _calculate_pads,
+    build_component_with_pads,
+    generate_footprint,
+)
 
 
 def _make_component(
@@ -178,3 +184,68 @@ class TestGenerateFootprint:
             path = generate_footprint(comp, tmpdir)
             content = Path(path).read_text()
             assert "F.SilkS" in content
+
+    def test_global_pad_scale_applies_to_all_pads(self):
+        comp = _make_component(PackageFamily.SOIC, 8, body_w=3.9, body_h=4.9, pitch=1.27)
+        base = build_component_with_pads(comp)
+        tuned = build_component_with_pads(comp, tuning=FootprintTuning(all_pad_scale=1.2))
+        assert len(base.pads) == len(tuned.pads)
+        for base_pad, tuned_pad in zip(base.pads, tuned.pads, strict=False):
+            assert tuned_pad.width == pytest.approx(base_pad.width * 1.2, abs=1e-4)
+            assert tuned_pad.height == pytest.approx(base_pad.height * 1.2, abs=1e-4)
+
+    def test_single_pad_scale_only_affects_target_pad(self):
+        comp = _make_component(PackageFamily.SOIC, 8, body_w=3.9, body_h=4.9, pitch=1.27)
+        base = build_component_with_pads(comp)
+        tuned = build_component_with_pads(
+            comp,
+            tuning=FootprintTuning(per_pad_scale={"1": 1.3}),
+        )
+        base_by_num = {pad.number: pad for pad in base.pads}
+        tuned_by_num = {pad.number: pad for pad in tuned.pads}
+        assert tuned_by_num["1"].width == pytest.approx(base_by_num["1"].width * 1.3, abs=1e-4)
+        assert tuned_by_num["1"].height == pytest.approx(base_by_num["1"].height * 1.3, abs=1e-4)
+        for num, base_pad in base_by_num.items():
+            if num == "1":
+                continue
+            assert tuned_by_num[num].width == pytest.approx(base_pad.width, abs=1e-4)
+            assert tuned_by_num[num].height == pytest.approx(base_pad.height, abs=1e-4)
+
+    def test_frame_scales_are_applied_to_output(self):
+        comp = _make_component(PackageFamily.SOIC, 8, body_w=4.0, body_h=4.0, pitch=1.27)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base_path = generate_footprint(comp, tmpdir)
+            base_content = Path(base_path).read_text()
+            path = generate_footprint(
+                comp,
+                tmpdir,
+                tuning=FootprintTuning(
+                    silk_scale=1.2,
+                    fab_scale=1.1,
+                    courtyard_scale=1.3,
+                ),
+            )
+            content = Path(path).read_text()
+            assert _layer_half_span(content, "F.SilkS") == pytest.approx(
+                _layer_half_span(base_content, "F.SilkS") * 1.2, abs=1e-4
+            )
+            assert _layer_half_span(content, "F.Fab") == pytest.approx(
+                _layer_half_span(base_content, "F.Fab") * 1.1, abs=1e-4
+            )
+            assert _layer_half_span(content, "F.CrtYd") == pytest.approx(
+                _layer_half_span(base_content, "F.CrtYd") * 1.3, abs=1e-4
+            )
+
+
+def _layer_half_span(footprint: str, layer: str) -> float:
+    """Extract the first horizontal rectangle half-span for a given layer."""
+    for line in footprint.splitlines():
+        if f'(layer "{layer}")' not in line:
+            continue
+        if "(fp_line" not in line:
+            continue
+        match = re.search(r"\(start\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\)", line)
+        if not match:
+            continue
+        return abs(float(match.group(1)))
+    raise AssertionError(f"Layer line not found: {layer}")
