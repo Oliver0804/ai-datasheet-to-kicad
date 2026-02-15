@@ -1,0 +1,205 @@
+"""Tests for AI pipeline utility functions."""
+
+import pytest
+
+from llmediter.ai.pipeline import GenerationPipeline, _infer_package_family, _rule_based_side
+from llmediter.core.models import (
+    ComponentData,
+    PackageDimensions,
+    PackageFamily,
+    PinInfo,
+    PinSide,
+    PinType,
+)
+
+
+class TestInferPackageFamily:
+    """Test package family inference from package type strings."""
+
+    @pytest.mark.parametrize(
+        "pkg_type, expected",
+        [
+            ("QFN-32", PackageFamily.QFN),
+            ("DFN-8", PackageFamily.DFN),
+            ("SOIC-8", PackageFamily.SOIC),
+            ("SOIC-16W", PackageFamily.SOIC),
+            ("SOP-8", PackageFamily.SOP),
+            ("SSOP-20", PackageFamily.SSOP),
+            ("TSSOP-14", PackageFamily.TSSOP),
+            ("MSOP-8", PackageFamily.MSOP),
+            ("QFP-100", PackageFamily.QFP),
+            ("LQFP-48", PackageFamily.LQFP),
+            ("TQFP-32", PackageFamily.TQFP),
+            ("BGA-256", PackageFamily.BGA),
+            ("WLP-30", PackageFamily.WLP),
+            ("WLCSP-30", PackageFamily.WLP),
+            ("CSP-48", PackageFamily.CSP),
+            ("SOT-23", PackageFamily.SOT),
+            ("SOD-123", PackageFamily.SOD),
+        ],
+    )
+    def test_smd_families(self, pkg_type: str, expected: PackageFamily):
+        assert _infer_package_family(pkg_type) == expected
+
+    @pytest.mark.parametrize(
+        "pkg_type, expected",
+        [
+            ("DIP-8", PackageFamily.DIP),
+            ("DIP-28", PackageFamily.DIP),
+            ("PDIP-16", PackageFamily.DIP),
+            ("CDIP-14", PackageFamily.DIP),
+            ("CERDIP-40", PackageFamily.DIP),
+            ("SPDIP-8", PackageFamily.DIP),
+        ],
+    )
+    def test_dip_variants(self, pkg_type: str, expected: PackageFamily):
+        assert _infer_package_family(pkg_type) == expected
+
+    @pytest.mark.parametrize(
+        "pkg_type, expected",
+        [
+            ("TO-220", PackageFamily.TO),
+            ("TO-252", PackageFamily.TO),
+            ("TO-263", PackageFamily.TO),
+            ("TO-92", PackageFamily.TO),
+            ("TO-247", PackageFamily.TO),
+            ("D2PAK", PackageFamily.TO),
+            ("DPAK", PackageFamily.TO),
+        ],
+    )
+    def test_to_variants(self, pkg_type: str, expected: PackageFamily):
+        assert _infer_package_family(pkg_type) == expected
+
+    def test_plcc(self):
+        assert _infer_package_family("PLCC-44") == PackageFamily.PLCC
+
+    def test_sip(self):
+        assert _infer_package_family("SIP-10") == PackageFamily.SIP
+
+    def test_unknown_is_custom(self):
+        assert _infer_package_family("UNKNOWN-PKG") == PackageFamily.CUSTOM
+
+    def test_tssop_not_ssop(self):
+        """TSSOP should match TSSOP, not SSOP."""
+        assert _infer_package_family("TSSOP-20") == PackageFamily.TSSOP
+
+    def test_lqfp_not_qfp(self):
+        """LQFP should match LQFP, not QFP."""
+        assert _infer_package_family("LQFP-48") == PackageFamily.LQFP
+
+
+class TestRuleBasedSide:
+    """Test rule-based pin side classification."""
+
+    def test_gnd_bottom(self):
+        pin = PinInfo(number="1", name="GND", pin_type=PinType.POWER_IN)
+        assert _rule_based_side(pin) == PinSide.BOTTOM
+
+    def test_agnd_bottom(self):
+        pin = PinInfo(number="1", name="AGND", pin_type=PinType.POWER_IN)
+        assert _rule_based_side(pin) == PinSide.BOTTOM
+
+    def test_ep_bottom(self):
+        pin = PinInfo(number="33", name="EP", pin_type=PinType.PASSIVE)
+        assert _rule_based_side(pin) == PinSide.BOTTOM
+
+    def test_nc_bottom(self):
+        pin = PinInfo(number="5", name="NC", pin_type=PinType.NO_CONNECT)
+        assert _rule_based_side(pin) == PinSide.BOTTOM
+
+    def test_vcc_top(self):
+        pin = PinInfo(number="1", name="VCC", pin_type=PinType.POWER_IN)
+        assert _rule_based_side(pin) == PinSide.TOP
+
+    def test_vin_top(self):
+        pin = PinInfo(number="1", name="VIN", pin_type=PinType.POWER_IN)
+        assert _rule_based_side(pin) == PinSide.TOP
+
+    def test_vbat_top(self):
+        pin = PinInfo(number="1", name="VBAT", pin_type=PinType.POWER_IN)
+        assert _rule_based_side(pin) == PinSide.TOP
+
+    def test_out_right(self):
+        pin = PinInfo(number="3", name="OUT", pin_type=PinType.OUTPUT)
+        assert _rule_based_side(pin) == PinSide.RIGHT
+
+    def test_vout_right(self):
+        pin = PinInfo(number="3", name="VOUT", pin_type=PinType.OUTPUT)
+        assert _rule_based_side(pin) == PinSide.RIGHT
+
+    def test_vsense_right(self):
+        """Feedback pins should be on RIGHT (output side)."""
+        pin = PinInfo(number="4", name="VSENSE", pin_type=PinType.INPUT)
+        assert _rule_based_side(pin) == PinSide.RIGHT
+
+    def test_fb_right(self):
+        pin = PinInfo(number="4", name="FB", pin_type=PinType.INPUT)
+        assert _rule_based_side(pin) == PinSide.RIGHT
+
+    def test_comp_right(self):
+        pin = PinInfo(number="5", name="COMP", pin_type=PinType.PASSIVE)
+        assert _rule_based_side(pin) == PinSide.RIGHT
+
+    def test_en_left(self):
+        pin = PinInfo(number="2", name="EN", pin_type=PinType.INPUT)
+        assert _rule_based_side(pin) == PinSide.LEFT
+
+    def test_generic_input_left(self):
+        pin = PinInfo(number="6", name="SDA", pin_type=PinType.BIDIRECTIONAL)
+        assert _rule_based_side(pin) == PinSide.LEFT
+
+
+class TestApplyCorrections:
+    """Test the apply_corrections static method."""
+
+    @pytest.fixture()
+    def sample_component(self) -> ComponentData:
+        return ComponentData(
+            part_number="TEST-IC",
+            package_type="QFN-8",
+            package_family=PackageFamily.QFN,
+            pins=[
+                PinInfo(number="1", name="VIN", pin_type=PinType.POWER_IN, side=PinSide.LEFT),
+                PinInfo(number="2", name="GND", pin_type=PinType.POWER_IN, side=PinSide.LEFT),
+                PinInfo(number="3", name="OUT", pin_type=PinType.OUTPUT, side=PinSide.LEFT),
+                PinInfo(number="4", name="EN", pin_type=PinType.INPUT, side=PinSide.RIGHT),
+            ],
+            dimensions=PackageDimensions(
+                body_width=3.0, body_height=3.0, lead_count=8
+            ),
+        )
+
+    def test_pin_side_corrections(self, sample_component: ComponentData):
+        corrections = [
+            {"pin_number": "1", "correct_side": "top", "reason": "VIN is power"},
+            {"pin_number": "2", "correct_side": "bottom", "reason": "GND goes bottom"},
+            {"pin_number": "3", "correct_side": "right", "reason": "OUT is output"},
+            {"pin_number": "4", "correct_side": "left", "reason": "EN is input"},
+        ]
+        result = GenerationPipeline.apply_corrections(sample_component, corrections, None)
+        assert result.pins[0].side == PinSide.TOP
+        assert result.pins[1].side == PinSide.BOTTOM
+        assert result.pins[2].side == PinSide.RIGHT
+        assert result.pins[3].side == PinSide.LEFT
+
+    def test_dimension_corrections(self, sample_component: ComponentData):
+        dim_corr = {"body_width": 4.0, "body_height": None, "reason": "wider"}
+        result = GenerationPipeline.apply_corrections(sample_component, [], dim_corr)
+        assert result.dimensions.body_width == 4.0
+        assert result.dimensions.body_height == 3.0  # unchanged
+
+    def test_no_corrections_returns_equivalent(self, sample_component: ComponentData):
+        result = GenerationPipeline.apply_corrections(sample_component, [], None)
+        assert result.part_number == sample_component.part_number
+        assert len(result.pins) == len(sample_component.pins)
+        for orig, updated in zip(sample_component.pins, result.pins):
+            assert orig.number == updated.number
+            assert orig.side == updated.side
+
+    def test_partial_pin_corrections(self, sample_component: ComponentData):
+        corrections = [{"pin_number": "1", "correct_side": "top", "reason": ""}]
+        result = GenerationPipeline.apply_corrections(sample_component, corrections, None)
+        assert result.pins[0].side == PinSide.TOP
+        assert result.pins[1].side == PinSide.LEFT  # unchanged
+        assert result.pins[2].side == PinSide.LEFT  # unchanged
+        assert result.pins[3].side == PinSide.RIGHT  # unchanged
