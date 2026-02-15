@@ -227,6 +227,7 @@ class TestLoopRouting:
         merged = GenerationPipeline._merge_route_decisions(
             decisions=decisions,
             review_issues=[],
+            structured_findings=[],
             pin_corrections=[],
             dim_corrections=None,
             critical_evidence_available=False,
@@ -245,6 +246,7 @@ class TestLoopRouting:
         merged = GenerationPipeline._merge_route_decisions(
             decisions=decisions,
             review_issues=[{"severity": "error", "target": "footprint"}],
+            structured_findings=[],
             pin_corrections=[],
             dim_corrections=None,
             critical_evidence_available=True,
@@ -255,6 +257,7 @@ class TestLoopRouting:
         merged = GenerationPipeline._merge_route_decisions(
             decisions=[],
             review_issues=[],
+            structured_findings=[],
             pin_corrections=[{"pin_number": "1", "correct_side": "top"}],
             dim_corrections=None,
             critical_evidence_available=False,
@@ -265,6 +268,7 @@ class TestLoopRouting:
         merged = GenerationPipeline._merge_route_decisions(
             decisions=[],
             review_issues=[{"severity": "error", "target": "footprint"}],
+            structured_findings=[],
             pin_corrections=[],
             dim_corrections=None,
             critical_evidence_available=False,
@@ -284,3 +288,60 @@ class TestCriticalInfoStop:
         )
         with pytest.raises(AIValidationError):
             pipeline._ensure_critical_data_available(extraction, checklist=[])
+
+
+class TestDimensionCandidateScoring:
+    def test_out_of_range_dimension_scores_low(self):
+        pipeline = GenerationPipeline(AIProviderConfig(api_key="dummy"))
+        score, reasons = pipeline._score_dimension_candidate(
+            {
+                "package_type": "TQFP-32",
+                "body_width": 120.0,
+                "body_height": 1.0,
+                "lead_pitch": 5.0,
+                "lead_width": 2.5,
+                "lead_count": 8,
+            },
+            fallback_family=PackageFamily.TQFP,
+            pin_count_hint=32,
+        )
+        assert score < 40
+        assert reasons
+
+
+class TestStructuredRouting:
+    def test_structured_footprint_error_routes_to_step4(self):
+        merged = GenerationPipeline._merge_route_decisions(
+            decisions=[],
+            review_issues=[],
+            structured_findings=[
+                {
+                    "target": "footprint",
+                    "severity": "error",
+                    "code": "pad_overlap",
+                    "description": "Pads overlap",
+                },
+            ],
+            pin_corrections=[],
+            dim_corrections=None,
+            critical_evidence_available=True,
+        )
+        assert merged["next_step"] == "step4_dimensions"
+
+    def test_structured_symbol_error_routes_to_step5(self):
+        merged = GenerationPipeline._merge_route_decisions(
+            decisions=[],
+            review_issues=[],
+            structured_findings=[
+                {
+                    "target": "symbol",
+                    "severity": "error",
+                    "code": "pin_number_duplicate",
+                    "description": "Duplicate pin number",
+                },
+            ],
+            pin_corrections=[],
+            dim_corrections=None,
+            critical_evidence_available=True,
+        )
+        assert merged["next_step"] == "step5_pin_classification"

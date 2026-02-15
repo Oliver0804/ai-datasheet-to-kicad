@@ -19,10 +19,16 @@ from PySide6.QtWidgets import (
 
 from llmediter.ai.pipeline import TOTAL_STEPS, GenerationPipeline
 from llmediter.core.exceptions import AIValidationError
+from llmediter.core.models import ValidationIssue
 from llmediter.core.models import AIProviderConfig, ComponentData, PdfExtractionResult
-from llmediter.generators.footprint_gen import generate_footprint
+from llmediter.generators.footprint_gen import build_component_with_pads, generate_footprint
 from llmediter.generators.symbol_gen import generate_symbol
 from llmediter.kicad.renderer import KicadRenderer
+from llmediter.validators.component_validator import validate_symbol
+from llmediter.validators.dfm_validator import (
+    evaluate_footprint_geometry,
+    issues_to_router_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +73,19 @@ class GenerationWorker(QThread):
         )
         return has_pin_pages and has_dim_pages and has_pin_img and has_dim_img
 
+    @staticmethod
+    def _symbol_issues_to_router_context(issues: list[ValidationIssue]) -> list[dict]:
+        out: list[dict] = []
+        for issue in issues:
+            out.append({
+                "target": "symbol",
+                "severity": issue.level,
+                "code": issue.code or "unspecified",
+                "description": issue.message,
+                "field": issue.field,
+            })
+        return out
+
     def run(self) -> None:
         start_ts = time.perf_counter()
         try:
@@ -92,6 +111,35 @@ class GenerationWorker(QThread):
                     fp_path = generate_footprint(component, tmpdir)
                     sym_path = generate_symbol(component, tmpdir)
 
+                    # Hard geometry gate (before AI visual scoring/review)
+                    component_with_pads = build_component_with_pads(component)
+                    fp_precheck_issues, fp_precheck_score = evaluate_footprint_geometry(
+                        component_with_pads
+                    )
+                    sym_precheck_issues = validate_symbol(component)
+                    structured_findings = (
+                        issues_to_router_context(fp_precheck_issues, target="footprint")
+                        + self._symbol_issues_to_router_context(sym_precheck_issues)
+                    )
+                    for issue in structured_findings:
+                        if issue.get("severity") in {"error", "warning"}:
+                            all_review_issues.append({
+                                "target": issue.get("target", "unknown"),
+                                "severity": issue.get("severity", "info"),
+                                "description": (
+                                    f"[precheck:{issue.get('code', 'unspecified')}] "
+                                    f"{issue.get('description', '')}"
+                                ),
+                            })
+                    hard_geometry_fail = any(i.level == "error" for i in fp_precheck_issues)
+                    if hard_geometry_fail:
+                        err_count = sum(1 for i in fp_precheck_issues if i.level == "error")
+                        self.progress_updated.emit(
+                            f"Loop {loop_idx}/{max_loops}: geometry precheck failed "
+                            f"({err_count} error(s), score={fp_precheck_score:.1f})",
+                            8,
+                        )
+
                     sym_svg: str | None = None
                     fp_svg: str | None = None
                     if renderer.is_available():
@@ -113,23 +161,40 @@ class GenerationWorker(QThread):
                         )
                         break
 
-                    review_issues, pin_corrections, dim_corrections = (
-                        pipeline.review_generated_files(
-                            component,
-                            symbol_svg=sym_svg,
-                            footprint_svg=fp_svg,
+                    review_issues: list[dict] = []
+                    pin_corrections: list[dict] = []
+                    dim_corrections: dict | None = None
+                    if not hard_geometry_fail:
+                        review_issues, pin_corrections, dim_corrections = (
+                            pipeline.review_generated_files(
+                                component,
+                                symbol_svg=sym_svg,
+                                footprint_svg=fp_svg,
+                            )
                         )
-                    )
-                    all_review_issues.extend(review_issues)
+                        all_review_issues.extend(review_issues)
+                    else:
+                        self.progress_updated.emit(
+                            "Skipping AI quality scoring due to hard geometry failures.",
+                            9,
+                        )
+                        # Force a dimension-flow retry path when geometry is broken.
+                        dim_corrections = {
+                            "body_width": None,
+                            "body_height": None,
+                            "reason": "Hard geometry precheck failed",
+                        }
 
                     route = pipeline.decide_next_step_from_generated_images(
                         component=component,
                         review_issues=review_issues,
+                        structured_findings=structured_findings,
                         pin_corrections=pin_corrections,
                         dim_corrections=dim_corrections,
                         symbol_svg=sym_svg,
                         footprint_svg=fp_svg,
                         critical_evidence_available=critical_evidence_available,
+                        precheck_score=fp_precheck_score,
                     )
                     next_step = str(route.get("next_step", "finalize"))
 

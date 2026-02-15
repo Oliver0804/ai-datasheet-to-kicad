@@ -17,24 +17,34 @@ from llmediter.generators.ipc_rules import calculate_land_pattern, DENSITY_NOMIN
 from llmediter.generators.templates import format_footprint
 
 
+def build_component_with_pads(component: ComponentData) -> ComponentData:
+    """Return a copy of component with generated pads populated."""
+    pads = _calculate_pads(component)
+    return component.model_copy(update={"pads": pads})
+
+
 def generate_footprint(component: ComponentData, output_dir: str) -> str:
     """Generate a .kicad_mod file. Returns the output file path."""
-    pads = _calculate_pads(component)
-    component_with_pads = component.model_copy(update={"pads": pads})
+    component_with_pads = build_component_with_pads(component)
+    pads = component_with_pads.pads
 
     land = calculate_land_pattern(
-        component.dimensions, component.package_family, DENSITY_NOMINAL
+        component_with_pads.dimensions, component_with_pads.package_family, DENSITY_NOMINAL
     )
 
-    body_w = component.dimensions.body_width
-    body_h = component.dimensions.body_height
+    body_w = component_with_pads.dimensions.body_width
+    body_h = component_with_pads.dimensions.body_height
 
     # For BGA/WLP/CSP: cross-validate body dimensions against pad grid extent
-    if component.package_family in (PackageFamily.BGA, PackageFamily.WLP, PackageFamily.CSP):
+    if component_with_pads.package_family in (
+        PackageFamily.BGA,
+        PackageFamily.WLP,
+        PackageFamily.CSP,
+    ):
         body_w, body_h = _validate_bga_body_dims(pads, body_w, body_h)
 
     content = format_footprint(
-        name=component.package_type,
+        name=component_with_pads.package_type,
         pads=pads,
         body_width=body_w,
         body_height=body_h,
@@ -43,7 +53,7 @@ def generate_footprint(component: ComponentData, output_dir: str) -> str:
 
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
-    filename = component.part_number or component.package_type
+    filename = component_with_pads.part_number or component_with_pads.package_type
     file_path = output_path / f"{filename}.kicad_mod"
     file_path.write_text(content, encoding="utf-8")
 

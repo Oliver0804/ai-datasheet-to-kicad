@@ -409,8 +409,11 @@ Context:
 - Target: {target}
 - Part number: {part_number}
 - Package: {package_type}
+- Precheck quality score: {precheck_score}
 - Findings:
 {findings}
+- Structured findings (validation codes):
+{structured_findings}
 - Pin corrections detected: {pin_corrections}
 - Dimension corrections detected: {dim_corrections}
 """

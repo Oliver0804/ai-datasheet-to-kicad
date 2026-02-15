@@ -167,6 +167,7 @@ class ValidationIssue(BaseModel):
     level: str  # "error" | "warning" | "info"
     message: str
     field: str = ""
+    code: str = ""
 
 
 class GenerationResult(BaseModel):

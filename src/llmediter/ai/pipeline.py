@@ -54,6 +54,18 @@ ROUTE_PRIORITY = {
     "stop_missing_info": 4,
 }
 
+MIN_DIMENSION_CANDIDATE_SCORE = 40.0
+MAX_DIMENSION_CANDIDATES = 3
+
+
+@dataclass
+class DimensionCandidate:
+    source: str
+    page: int | None
+    data: dict
+    score: float
+    reasons: list[str] = field(default_factory=list)
+
 SYSTEM_PAGE_IDENTIFY = """You identify the most relevant pages in an IC datasheet.
 Given a list of pages with brief text, identify which pages contain:
 1. Pin configuration / pinout diagram
@@ -507,14 +519,17 @@ class GenerationPipeline:
         self,
         component: ComponentData,
         review_issues: list[dict],
+        structured_findings: list[dict] | None,
         pin_corrections: list[dict],
         dim_corrections: dict | None,
         symbol_svg: str | None = None,
         footprint_svg: str | None = None,
         critical_evidence_available: bool = False,
+        precheck_score: float | None = None,
     ) -> dict:
         """Use generated images + review findings to route the next processing step."""
         findings = self._format_review_findings(review_issues)
+        structured_text = self._format_structured_findings(structured_findings or [])
         decisions: list[dict] = []
 
         sym_png = _svg_to_png(symbol_svg) if symbol_svg else None
@@ -523,7 +538,9 @@ class GenerationPipeline:
                 target="symbol",
                 part_number=component.part_number,
                 package_type=component.package_type,
+                precheck_score=f"{(precheck_score or 0.0):.1f}",
                 findings=findings,
+                structured_findings=structured_text,
                 pin_corrections=json.dumps(pin_corrections, ensure_ascii=True),
                 dim_corrections=json.dumps(dim_corrections or {}, ensure_ascii=True),
             )
@@ -542,7 +559,9 @@ class GenerationPipeline:
                 target="footprint",
                 part_number=component.part_number,
                 package_type=component.package_type,
+                precheck_score=f"{(precheck_score or 0.0):.1f}",
                 findings=findings,
+                structured_findings=structured_text,
                 pin_corrections=json.dumps(pin_corrections, ensure_ascii=True),
                 dim_corrections=json.dumps(dim_corrections or {}, ensure_ascii=True),
             )
@@ -558,6 +577,7 @@ class GenerationPipeline:
         merged = self._merge_route_decisions(
             decisions=decisions,
             review_issues=review_issues,
+            structured_findings=structured_findings or [],
             pin_corrections=pin_corrections,
             dim_corrections=dim_corrections,
             critical_evidence_available=critical_evidence_available,
@@ -682,6 +702,7 @@ class GenerationPipeline:
     def _merge_route_decisions(
         decisions: list[dict],
         review_issues: list[dict],
+        structured_findings: list[dict],
         pin_corrections: list[dict],
         dim_corrections: dict | None,
         critical_evidence_available: bool = False,
@@ -729,13 +750,41 @@ class GenerationPipeline:
 
         # Heuristic fallback if router was unavailable or too optimistic.
         if selected["next_step"] == "finalize":
-            if pin_corrections:
+            severe_fp_codes = {
+                "pad_count_mismatch",
+                "pad_overlap",
+                "shape_not_circular_for_bga",
+                "courtyard_overlap",
+                "courtyard_margin_too_small",
+                "silkscreen_pad_clearance",
+            }
+            severe_sym_codes = {
+                "pin_number_duplicate",
+                "pin_number_missing",
+                "pin_side_convention",
+            }
+            for finding in structured_findings:
+                code = str(finding.get("code", ""))
+                target = str(finding.get("target", "")).lower()
+                severity = str(finding.get("severity", "")).lower()
+                if severity != "error":
+                    continue
+                if code in severe_fp_codes or target == "footprint":
+                    selected["next_step"] = "step4_dimensions"
+                    selected["reason"] = f"Structured footprint error: {code}"
+                    break
+                if code in severe_sym_codes or target == "symbol":
+                    selected["next_step"] = "step5_pin_classification"
+                    selected["reason"] = f"Structured symbol error: {code}"
+                    break
+
+            if selected["next_step"] == "finalize" and pin_corrections:
                 selected["next_step"] = "step5_pin_classification"
                 selected["reason"] = "Pin correction needed"
-            elif dim_corrections:
+            elif selected["next_step"] == "finalize" and dim_corrections:
                 selected["next_step"] = "step4_dimensions"
                 selected["reason"] = "Dimension correction needed"
-            else:
+            elif selected["next_step"] == "finalize":
                 for issue in review_issues:
                     severity = str(issue.get("severity", "info")).lower()
                     target = str(issue.get("target", "")).lower()
@@ -789,6 +838,19 @@ class GenerationPipeline:
             tgt = str(issue.get("target", "unknown"))
             desc = str(issue.get("description", ""))
             lines.append(f"- [{sev}] {tgt}: {desc}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _format_structured_findings(structured_findings: list[dict]) -> str:
+        if not structured_findings:
+            return "- none"
+        lines: list[str] = []
+        for item in structured_findings[:25]:
+            sev = str(item.get("severity", "info")).upper()
+            tgt = str(item.get("target", "unknown"))
+            code = str(item.get("code", "unspecified"))
+            desc = str(item.get("description", ""))
+            lines.append(f"- [{sev}] {tgt}#{code}: {desc}")
         return "\n".join(lines)
 
     @staticmethod
@@ -1216,12 +1278,15 @@ class GenerationPipeline:
         dim_text = text[:8000]
         prompt = USER_DIMENSIONS.format(text=dim_text)
 
+        base_family = _infer_package_family(package_hint) if package_hint else PackageFamily.CUSTOM
+
         # Inject KiCad reference data if available
         if package_hint:
-            family = _infer_package_family(package_hint)
-            ref_summary = get_reference_summary(family, pin_count_hint or None)
+            ref_summary = get_reference_summary(base_family, pin_count_hint or None)
             if ref_summary:
                 prompt += f"\n\n{ref_summary}"
+
+        candidates: list[DimensionCandidate] = []
 
         # Collect candidate images: dimension pages first, then pinout pages
         candidate_pages: list[int] = []
@@ -1232,31 +1297,32 @@ class GenerationPipeline:
             if p in extraction.page_images and p not in candidate_pages:
                 candidate_pages.append(p)
 
-        # Try multimodal with each candidate image
-        for page_num in candidate_pages[:3]:  # Try up to 3 images
+        # Try multimodal with each candidate image (collect multiple candidates)
+        for page_num in candidate_pages[:3]:
             image_bytes = extraction.page_images[page_num]
             for attempt in range(MAX_RETRIES):
                 try:
                     result = self._provider.chat_json_with_image(
                         SYSTEM_DIMENSIONS, prompt, image_bytes
                     )
-                    # Validate the result has meaningful dimensions
-                    bw = result.get("body_width") or 0
-                    bh = result.get("body_height") or 0
-                    if bw > 0 and bh > 0:
-                        return result
-                    logger.warning(
-                        f"Dimension image page {page_num} returned zero dimensions, trying next"
+                    self._collect_dimension_candidate(
+                        candidates,
+                        source=f"image-page-{page_num + 1}",
+                        page=page_num,
+                        data=result,
+                        fallback_family=base_family,
+                        pin_count_hint=pin_count_hint,
                     )
-                    break  # Try next image
+                    # one response per page attempt is enough for diversity
+                    break
                 except AIProviderError as e:
                     logger.warning(
                         f"Dimension analysis (page {page_num}) attempt {attempt + 1} failed: {e}"
                     )
                     if attempt == MAX_RETRIES - 1:
-                        break  # Try next image
+                        break
 
-        # If full-page analysis fails, retry with clipped screenshots on dimension pages
+        # Retry with clipped screenshots on dimension pages to increase candidate diversity
         if extraction.pdf_path:
             for page_num in extraction.dimension_pages[:2]:
                 clip_images = _render_page_clips(
@@ -1270,35 +1336,207 @@ class GenerationPipeline:
                         f"(page {page_num + 1})",
                         self._progress.completed_steps,
                     )
-                for image_bytes in clip_images:
+                for clip_idx, image_bytes in enumerate(clip_images[:3]):
                     try:
                         result = self._provider.chat_json_with_image(
                             SYSTEM_DIMENSIONS, prompt, image_bytes
                         )
-                        bw = result.get("body_width") or 0
-                        bh = result.get("body_height") or 0
-                        if bw > 0 and bh > 0:
-                            return result
+                        self._collect_dimension_candidate(
+                            candidates,
+                            source=f"clip-page-{page_num + 1}-#{clip_idx + 1}",
+                            page=page_num,
+                            data=result,
+                            fallback_family=base_family,
+                            pin_count_hint=pin_count_hint,
+                        )
                     except AIProviderError:
                         continue
 
-        if candidate_pages:
-            self._progress.warnings.append(
-                "Multimodal dimension analysis failed or returned zero, falling back to text-only"
-            )
-
-        # Fallback: text-only dimension analysis
+        # Always include one text-only candidate for robustness
         for attempt in range(MAX_RETRIES):
             try:
-                return self._provider.chat_json(SYSTEM_DIMENSIONS, prompt)
+                result = self._provider.chat_json(SYSTEM_DIMENSIONS, prompt)
+                self._collect_dimension_candidate(
+                    candidates,
+                    source="text-only",
+                    page=None,
+                    data=result,
+                    fallback_family=base_family,
+                    pin_count_hint=pin_count_hint,
+                )
+                break
             except AIProviderError as e:
-                if attempt == MAX_RETRIES - 1:
+                if attempt == MAX_RETRIES - 1 and not candidates:
                     raise AIValidationError(
                         f"Dimension analysis failed after {MAX_RETRIES} attempts",
                         errors=[str(e)],
                     ) from e
 
-        return {}  # unreachable
+        if not candidates:
+            raise AIValidationError(
+                "Dimension analysis produced no usable candidates",
+                errors=["no candidate returned valid positive body dimensions"],
+            )
+
+        # Keep only top-N candidates by score; use best candidate downstream.
+        candidates.sort(key=lambda c: c.score, reverse=True)
+        top = candidates[:MAX_DIMENSION_CANDIDATES]
+        best = top[0]
+        self._report(
+            f"  └ Dimension candidates: {len(candidates)} total, "
+            f"best={best.score:.1f} from {best.source}",
+            self._progress.completed_steps,
+        )
+        for cand in top[1:]:
+            self._report(
+                f"    · alt {cand.source}: score={cand.score:.1f}",
+                self._progress.completed_steps,
+            )
+
+        if best.score < MIN_DIMENSION_CANDIDATE_SCORE:
+            raise AIValidationError(
+                "Dimension candidates are too low quality",
+                errors=best.reasons or ["dimension candidate score too low"],
+            )
+
+        # Warn when there is major disagreement between top candidates.
+        if len(top) > 1:
+            bw0 = float(best.data.get("body_width") or 0)
+            bh0 = float(best.data.get("body_height") or 0)
+            bw1 = float(top[1].data.get("body_width") or 0)
+            bh1 = float(top[1].data.get("body_height") or 0)
+            if bw0 > 0 and bh0 > 0 and (abs(bw0 - bw1) > 0.5 or abs(bh0 - bh1) > 0.5):
+                self._progress.warnings.append(
+                    "Top dimension candidates disagree significantly; using highest score"
+                )
+
+        return best.data
+
+    def _collect_dimension_candidate(
+        self,
+        out: list[DimensionCandidate],
+        source: str,
+        page: int | None,
+        data: dict,
+        fallback_family: PackageFamily,
+        pin_count_hint: int,
+    ) -> None:
+        """Normalize and score one dimension candidate."""
+        candidate = dict(data)
+        bw = _as_float(candidate.get("body_width"))
+        bh = _as_float(candidate.get("body_height"))
+        if bw <= 0 or bh <= 0:
+            self._progress.warnings.append(
+                f"Discarded dimension candidate '{source}': non-positive body size"
+            )
+            return
+        candidate["body_width"] = bw
+        candidate["body_height"] = bh
+
+        lead_pitch = _as_optional_float(candidate.get("lead_pitch"))
+        lead_width = _as_optional_float(candidate.get("lead_width"))
+        lead_length = _as_optional_float(candidate.get("lead_length"))
+        tpw = _as_optional_float(candidate.get("thermal_pad_width"))
+        tph = _as_optional_float(candidate.get("thermal_pad_height"))
+        standoff = _as_optional_float(candidate.get("standoff_height"))
+        lead_count = _as_optional_int(candidate.get("lead_count"))
+
+        candidate["lead_pitch"] = lead_pitch
+        candidate["lead_width"] = lead_width
+        candidate["lead_length"] = lead_length
+        candidate["thermal_pad_width"] = tpw
+        candidate["thermal_pad_height"] = tph
+        candidate["standoff_height"] = standoff
+        candidate["lead_count"] = lead_count if lead_count is not None else 0
+
+        if not candidate.get("package_type"):
+            candidate["package_type"] = fallback_family.value
+
+        score, reasons = self._score_dimension_candidate(
+            candidate,
+            fallback_family=fallback_family,
+            pin_count_hint=pin_count_hint,
+        )
+        out.append(DimensionCandidate(
+            source=source,
+            page=page,
+            data=candidate,
+            score=score,
+            reasons=reasons,
+        ))
+
+    def _score_dimension_candidate(
+        self,
+        dim_data: dict,
+        fallback_family: PackageFamily,
+        pin_count_hint: int,
+    ) -> tuple[float, list[str]]:
+        """Score one dimension candidate using package-family sanity rules."""
+        reasons: list[str] = []
+        score = 100.0
+
+        bw = _as_float(dim_data.get("body_width"))
+        bh = _as_float(dim_data.get("body_height"))
+        if bw <= 0 or bh <= 0:
+            reasons.append("body size must be positive")
+            return 0.0, reasons
+
+        family = fallback_family
+        pkg_type = str(dim_data.get("package_type") or "")
+        if pkg_type:
+            family = _infer_package_family(pkg_type)
+
+        # Generic sanity
+        if bw > 80 or bh > 80:
+            score -= 35
+            reasons.append("body dimensions are unrealistically large")
+        aspect = max(bw / max(bh, 1e-6), bh / max(bw, 1e-6))
+        if aspect > 4.0:
+            score -= 20
+            reasons.append("body aspect ratio is extreme")
+
+        pitch = _as_optional_float(dim_data.get("lead_pitch"))
+        lead_width = _as_optional_float(dim_data.get("lead_width"))
+        lead_count = _as_optional_int(dim_data.get("lead_count"))
+
+        rule = _dimension_family_rule(family)
+        if pitch is not None:
+            pmin, pmax = rule["pitch"]
+            if not (pmin <= pitch <= pmax):
+                score -= 22
+                reasons.append(f"lead_pitch {pitch} outside expected range {pmin}-{pmax}")
+        if lead_width is not None:
+            wmin, wmax = rule["lead_width"]
+            if not (wmin <= lead_width <= wmax):
+                score -= 15
+                reasons.append(f"lead_width {lead_width} outside expected range {wmin}-{wmax}")
+
+        bmin, bmax = rule["body"]
+        if not (bmin <= bw <= bmax) or not (bmin <= bh <= bmax):
+            score -= 20
+            reasons.append(f"body size outside expected range {bmin}-{bmax}")
+
+        if pin_count_hint > 0 and lead_count is not None and lead_count > 0:
+            allowed = max(2, int(pin_count_hint * 0.1))
+            if abs(lead_count - pin_count_hint) > allowed:
+                score -= 18
+                reasons.append(
+                    f"lead_count {lead_count} mismatches hint {pin_count_hint}"
+                )
+
+        if family in (PackageFamily.BGA, PackageFamily.WLP, PackageFamily.CSP):
+            if pitch is not None and lead_width is not None and lead_width >= pitch:
+                score -= 30
+                reasons.append("ball diameter should be smaller than pitch")
+
+        # Penalize family flip against strong hint (except CUSTOM fallback).
+        if fallback_family != PackageFamily.CUSTOM and family != fallback_family:
+            score -= 18
+            reasons.append(
+                f"package family {family.value} conflicts with hint {fallback_family.value}"
+            )
+
+        return max(0.0, score), reasons
 
     def _select_classification_image(
         self, extraction: PdfExtractionResult
@@ -1581,6 +1819,58 @@ def _rule_based_side(pin: PinInfo) -> PinSide:
 
     # Input / control → LEFT (default)
     return PinSide.LEFT
+
+
+def _dimension_family_rule(family: PackageFamily) -> dict[str, tuple[float, float]]:
+    """Return rough expected ranges for dimension sanity checks."""
+    rules: dict[PackageFamily, dict[str, tuple[float, float]]] = {
+        PackageFamily.QFN: {"body": (1.0, 20.0), "pitch": (0.2, 1.0), "lead_width": (0.08, 0.8)},
+        PackageFamily.DFN: {"body": (1.0, 20.0), "pitch": (0.2, 1.0), "lead_width": (0.08, 0.8)},
+        PackageFamily.SOIC: {"body": (2.0, 35.0), "pitch": (0.4, 2.54), "lead_width": (0.1, 1.2)},
+        PackageFamily.SOP: {"body": (2.0, 35.0), "pitch": (0.4, 2.54), "lead_width": (0.1, 1.2)},
+        PackageFamily.SSOP: {"body": (2.0, 35.0), "pitch": (0.3, 1.27), "lead_width": (0.08, 0.9)},
+        PackageFamily.TSSOP: {"body": (2.0, 35.0), "pitch": (0.3, 1.0), "lead_width": (0.08, 0.9)},
+        PackageFamily.MSOP: {"body": (2.0, 20.0), "pitch": (0.3, 1.27), "lead_width": (0.08, 0.9)},
+        PackageFamily.QFP: {"body": (4.0, 60.0), "pitch": (0.3, 1.27), "lead_width": (0.08, 0.8)},
+        PackageFamily.LQFP: {"body": (4.0, 60.0), "pitch": (0.3, 1.0), "lead_width": (0.08, 0.8)},
+        PackageFamily.TQFP: {"body": (4.0, 60.0), "pitch": (0.3, 1.0), "lead_width": (0.08, 0.8)},
+        PackageFamily.BGA: {"body": (2.0, 70.0), "pitch": (0.3, 1.5), "lead_width": (0.12, 1.0)},
+        PackageFamily.WLP: {"body": (1.0, 20.0), "pitch": (0.2, 1.0), "lead_width": (0.08, 0.8)},
+        PackageFamily.CSP: {"body": (1.0, 25.0), "pitch": (0.25, 1.2), "lead_width": (0.1, 0.9)},
+        PackageFamily.SOT: {"body": (1.0, 20.0), "pitch": (0.4, 2.0), "lead_width": (0.1, 1.0)},
+        PackageFamily.SOD: {"body": (1.0, 20.0), "pitch": (0.4, 2.0), "lead_width": (0.1, 1.0)},
+        PackageFamily.DIP: {"body": (3.0, 80.0), "pitch": (1.27, 5.08), "lead_width": (0.4, 2.0)},
+        PackageFamily.SIP: {"body": (2.0, 80.0), "pitch": (1.27, 5.08), "lead_width": (0.4, 2.0)},
+        PackageFamily.TO: {"body": (2.0, 50.0), "pitch": (1.0, 5.08), "lead_width": (0.4, 2.0)},
+        PackageFamily.PLCC: {"body": (5.0, 50.0), "pitch": (0.5, 1.27), "lead_width": (0.1, 1.0)},
+        PackageFamily.CUSTOM: {"body": (1.0, 80.0), "pitch": (0.2, 5.08), "lead_width": (0.08, 2.0)},
+    }
+    return rules[family]
+
+
+def _as_float(value: object) -> float:
+    try:
+        return float(value) if value is not None else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _as_optional_float(value: object) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_optional_int(value: object) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _render_page_montage(pdf_path: str, page_numbers: list[int]) -> bytes | None:

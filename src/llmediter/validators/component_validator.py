@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
+
 from llmediter.core.models import (
     ComponentData,
     PinInfo,
@@ -36,16 +38,15 @@ def _check_pin_numbers(pins: list[PinInfo]) -> list[ValidationIssue]:
                 level="error",
                 message=f"Duplicate pin number: {num}",
                 field=f"pins.{num}",
+                code="pin_number_duplicate",
             ))
         seen.add(num)
 
     # Check if numeric pins are sequential
     numeric_pins = []
     for n in numbers:
-        try:
+        with suppress(ValueError):
             numeric_pins.append(int(n))
-        except ValueError:
-            pass
 
     if numeric_pins:
         numeric_pins.sort()
@@ -56,6 +57,7 @@ def _check_pin_numbers(pins: list[PinInfo]) -> list[ValidationIssue]:
                 level="warning",
                 message=f"Missing pin numbers: {sorted(missing)}",
                 field="pins",
+                code="pin_number_missing",
             ))
 
     return issues
@@ -70,6 +72,7 @@ def _check_pin_names(pins: list[PinInfo]) -> list[ValidationIssue]:
                 level="warning",
                 message=f"Pin {pin.number} has empty name",
                 field=f"pins.{pin.number}",
+                code="pin_name_empty",
             ))
     return issues
 
@@ -93,6 +96,7 @@ def _check_power_pins(pins: list[PinInfo]) -> list[ValidationIssue]:
             level="info",
             message="No power supply pin (VCC/VDD) detected",
             field="pins",
+            code="no_power_pin",
         ))
 
     if not has_ground:
@@ -100,6 +104,7 @@ def _check_power_pins(pins: list[PinInfo]) -> list[ValidationIssue]:
             level="info",
             message="No ground pin (GND/VSS) detected",
             field="pins",
+            code="no_ground_pin",
         ))
 
     return issues
@@ -128,6 +133,7 @@ def _check_pin_side_conventions(pins: list[PinInfo]) -> list[ValidationIssue]:
                     level="warning",
                     message=f"Pin {pin.number} ({pin.name}) is ground but placed on {pin.side.value} (should be bottom)",
                     field=f"pins.{pin.number}.side",
+                    code="pin_side_convention",
                 ))
 
         # Power supply pins should be on TOP
@@ -137,6 +143,7 @@ def _check_pin_side_conventions(pins: list[PinInfo]) -> list[ValidationIssue]:
                     level="warning",
                     message=f"Pin {pin.number} ({pin.name}) is power supply but placed on {pin.side.value} (should be top)",
                     field=f"pins.{pin.number}.side",
+                    code="pin_side_convention",
                 ))
 
     return issues

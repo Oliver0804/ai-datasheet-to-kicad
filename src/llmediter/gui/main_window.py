@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from llmediter.core.models import AIProviderConfig, ComponentData, GenerationResult
-from llmediter.generators.footprint_gen import generate_footprint
+from llmediter.generators.footprint_gen import build_component_with_pads, generate_footprint
 from llmediter.generators.symbol_gen import generate_symbol
 from llmediter.gui.footprint_panel import FootprintPanel
 from llmediter.gui.pdf_panel import PdfPanel
@@ -174,7 +174,8 @@ class MainWindow(QMainWindow):
             sym_path = generate_symbol(component, tmpdir)
 
             # Validate
-            fp_issues = validate_footprint(component)
+            component_with_pads = build_component_with_pads(component)
+            fp_issues = validate_footprint(component_with_pads)
             sym_issues = validate_symbol(component)
             all_issues = fp_issues + sym_issues
 
