@@ -259,3 +259,4 @@ class AIProviderConfig(BaseModel):
     model: str = "gpt-5.2"
     temperature: float = 0.1
     max_tokens: int = 4096
+    max_loop_iterations: int = Field(default=2, ge=1, le=10)

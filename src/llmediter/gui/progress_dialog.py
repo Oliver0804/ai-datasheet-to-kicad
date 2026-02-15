@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import tempfile
+import time
 
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from llmediter.ai.pipeline import TOTAL_STEPS, GenerationPipeline
+from llmediter.core.exceptions import AIValidationError
 from llmediter.core.models import AIProviderConfig, ComponentData, PdfExtractionResult
 from llmediter.generators.footprint_gen import generate_footprint
 from llmediter.generators.symbol_gen import generate_symbol
@@ -44,12 +46,29 @@ class GenerationWorker(QThread):
         super().__init__(parent)
         self._ai_config = ai_config
         self._extraction = extraction
+        self.elapsed_seconds: float = 0.0
+        self.total_tokens: int = 0
+        self.total_prompt_tokens: int = 0
+        self.total_completion_tokens: int = 0
 
     def _on_pipeline_progress(self, step: str, completed: int) -> None:
         """Callback from pipeline — emits Qt signal to UI thread."""
         self.progress_updated.emit(step, completed)
 
+    def _has_critical_evidence(self) -> bool:
+        """True when pinout+dimension evidence pages and images are available."""
+        has_pin_pages = bool(self._extraction.pinout_pages)
+        has_dim_pages = bool(self._extraction.dimension_pages)
+        has_pin_img = any(
+            p in self._extraction.page_images for p in self._extraction.pinout_pages
+        )
+        has_dim_img = any(
+            p in self._extraction.page_images for p in self._extraction.dimension_pages
+        )
+        return has_pin_pages and has_dim_pages and has_pin_img and has_dim_img
+
     def run(self) -> None:
+        start_ts = time.perf_counter()
         try:
             pipeline = GenerationPipeline(
                 self._ai_config,
@@ -58,63 +77,110 @@ class GenerationWorker(QThread):
             # Steps 1-7: AI analysis
             component = pipeline.run(self._extraction)
 
-            # Steps 8-9: Generate files, render, and AI review
-            review_issues: list[dict] = []
-            pin_corrections: list[dict] = []
-            dim_corrections: dict | None = None
-
+            # Steps 8-9 loop: generate -> render -> AI review -> route -> continue
+            max_loops = max(1, self._ai_config.max_loop_iterations)
+            critical_evidence_available = self._has_critical_evidence()
+            all_review_issues: list[dict] = []
             with tempfile.TemporaryDirectory() as tmpdir:
-                self.progress_updated.emit(
-                    f"Step 8/{TOTAL_STEPS}: Generating files for review...", 7
-                )
-                fp_path = generate_footprint(component, tmpdir)
-                sym_path = generate_symbol(component, tmpdir)
-
-                # Render to SVG
                 renderer = KicadRenderer()
-                sym_svg: str | None = None
-                fp_svg: str | None = None
-
-                if renderer.is_available():
-                    try:
-                        fp_svg = renderer.render_footprint_svg(fp_path)
-                    except Exception as e:
-                        logger.warning(f"Footprint render for review failed: {e}")
-                    try:
-                        sym_svg = renderer.render_symbol_svg(
-                            sym_path, component.part_number
-                        )
-                    except Exception as e:
-                        logger.warning(f"Symbol render for review failed: {e}")
-
-                # AI review (Step 9)
-                if sym_svg or fp_svg:
-                    review_issues, pin_corrections, dim_corrections = (
-                        pipeline.review_generated_files(
-                            component, symbol_svg=sym_svg, footprint_svg=fp_svg
-                        )
-                    )
-
-                # Auto-correction: apply review corrections and re-generate once
-                has_corrections = bool(pin_corrections) or bool(dim_corrections)
-                if has_corrections:
+                for loop_idx in range(1, max_loops + 1):
                     self.progress_updated.emit(
-                        "Applying IEEE/IPC corrections and re-generating...",
-                        TOTAL_STEPS,
+                        f"Loop {loop_idx}/{max_loops}: generating files for review...",
+                        7,
                     )
-                    component = GenerationPipeline.apply_corrections(
-                        component, pin_corrections, dim_corrections
-                    )
-                    # Re-generate with corrected data
+
                     fp_path = generate_footprint(component, tmpdir)
                     sym_path = generate_symbol(component, tmpdir)
+
+                    sym_svg: str | None = None
+                    fp_svg: str | None = None
+                    if renderer.is_available():
+                        try:
+                            fp_svg = renderer.render_footprint_svg(fp_path)
+                        except Exception as e:
+                            logger.warning(f"Footprint render for review failed: {e}")
+                        try:
+                            sym_svg = renderer.render_symbol_svg(
+                                sym_path, component.part_number
+                            )
+                        except Exception as e:
+                            logger.warning(f"Symbol render for review failed: {e}")
+
+                    if not sym_svg and not fp_svg:
+                        self.progress_updated.emit(
+                            "No SVG available for AI review. Finalizing current result.",
+                            TOTAL_STEPS,
+                        )
+                        break
+
+                    review_issues, pin_corrections, dim_corrections = (
+                        pipeline.review_generated_files(
+                            component,
+                            symbol_svg=sym_svg,
+                            footprint_svg=fp_svg,
+                        )
+                    )
+                    all_review_issues.extend(review_issues)
+
+                    route = pipeline.decide_next_step_from_generated_images(
+                        component=component,
+                        review_issues=review_issues,
+                        pin_corrections=pin_corrections,
+                        dim_corrections=dim_corrections,
+                        symbol_svg=sym_svg,
+                        footprint_svg=fp_svg,
+                        critical_evidence_available=critical_evidence_available,
+                    )
+                    next_step = str(route.get("next_step", "finalize"))
+
+                    if next_step == "stop_missing_info":
+                        missing = route.get("missing_information") or [
+                            "critical datasheet information is missing",
+                        ]
+                        raise AIValidationError(
+                            "Pipeline stopped due to missing critical information",
+                            errors=[str(item) for item in missing],
+                        )
+
+                    needs_continue = (
+                        next_step != "finalize"
+                        or bool(pin_corrections)
+                        or bool(dim_corrections)
+                    )
+                    if not needs_continue:
+                        self.progress_updated.emit(
+                            f"Loop {loop_idx}/{max_loops}: quality accepted.",
+                            TOTAL_STEPS,
+                        )
+                        break
+
+                    if loop_idx >= max_loops:
+                        if pin_corrections or dim_corrections:
+                            component = GenerationPipeline.apply_corrections(
+                                component,
+                                pin_corrections,
+                                dim_corrections,
+                            )
+                        self.progress_updated.emit(
+                            f"Reached max loops ({max_loops}); returning best result.",
+                            TOTAL_STEPS,
+                        )
+                        break
+
                     self.progress_updated.emit(
-                        "Re-generation with corrections complete",
+                        f"Loop {loop_idx}/{max_loops}: continue from {next_step}",
                         TOTAL_STEPS,
+                    )
+                    component = pipeline.continue_from_step(
+                        component=component,
+                        extraction=self._extraction,
+                        next_step=next_step,
+                        pin_corrections=pin_corrections,
+                        dim_corrections=dim_corrections,
                     )
 
             # Emit review issues as progress log
-            for issue in review_issues:
+            for issue in all_review_issues:
                 severity = issue.get("severity", "info").upper()
                 target = issue.get("target", "")
                 desc = issue.get("description", "")
@@ -128,8 +194,21 @@ class GenerationWorker(QThread):
             for err in pipeline.progress.errors:
                 self.progress_updated.emit(f"Error: {err}", TOTAL_STEPS)
 
+            self.elapsed_seconds = time.perf_counter() - start_ts
+            self.total_tokens = pipeline.progress.total_tokens
+            self.total_prompt_tokens = pipeline.progress.total_prompt_tokens
+            self.total_completion_tokens = pipeline.progress.total_completion_tokens
+            self.progress_updated.emit(
+                "Summary: "
+                f"{self.elapsed_seconds:.1f}s, "
+                f"{self.total_tokens} tokens total "
+                f"({self.total_prompt_tokens} in + {self.total_completion_tokens} out)",
+                TOTAL_STEPS,
+            )
+
             self.finished.emit(component)
         except Exception as e:
+            self.elapsed_seconds = time.perf_counter() - start_ts
             self.error.emit(str(e))
 
 
@@ -205,8 +284,21 @@ class ProgressDialog(QDialog):
         self._worker.wait()  # Ensure QThread is fully stopped before proceeding
         self._result = component
         self._progress_bar.setValue(TOTAL_STEPS)
-        self._status_label.setText("Generation complete!")
-        self._log.append("\nDone! You can close this dialog.")
+        elapsed = self._worker.elapsed_seconds
+        total_tokens = self._worker.total_tokens
+        if total_tokens > 0:
+            self._status_label.setText(
+                f"Generation complete! ({elapsed:.1f}s, {total_tokens} tokens)"
+            )
+            self._log.append(
+                "\nDone! "
+                f"Elapsed: {elapsed:.1f}s | Tokens: {total_tokens} "
+                f"({self._worker.total_prompt_tokens} in + "
+                f"{self._worker.total_completion_tokens} out)"
+            )
+        else:
+            self._status_label.setText(f"Generation complete! ({elapsed:.1f}s)")
+            self._log.append(f"\nDone! Elapsed: {elapsed:.1f}s")
         self._close_btn.setEnabled(True)
         self.generation_complete.emit(component)
 

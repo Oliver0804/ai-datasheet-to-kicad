@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -94,6 +95,7 @@ class SettingsDialog(QDialog):
             model=self._model_input.currentText().strip()
             or self._model_input.currentData()
             or "",
+            max_loop_iterations=self._max_loops_spin.value(),
         )
 
     def _setup_ui(self) -> None:
@@ -137,6 +139,15 @@ class SettingsDialog(QDialog):
         model_layout.addWidget(self._fetch_models_btn)
         form.addRow("Model:", model_layout)
 
+        # Iteration control
+        self._max_loops_spin = QSpinBox()
+        self._max_loops_spin.setRange(1, 10)
+        self._max_loops_spin.setValue(2)
+        self._max_loops_spin.setToolTip(
+            "Maximum optimization loops (generate -> AI review -> correction)."
+        )
+        form.addRow("Max Loops:", self._max_loops_spin)
+
         layout.addLayout(form)
 
         # Info label
@@ -179,6 +190,8 @@ class SettingsDialog(QDialog):
             self._model_input.setCurrentIndex(idx)
         else:
             self._model_input.setEditText(self._config.model)
+
+        self._max_loops_spin.setValue(self._config.max_loop_iterations)
 
     def _get_provider_key(self) -> str:
         return self._provider_combo.currentData() or "custom"

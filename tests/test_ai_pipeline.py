@@ -3,10 +3,13 @@
 import pytest
 
 from llmediter.ai.pipeline import GenerationPipeline, _infer_package_family, _rule_based_side
+from llmediter.core.exceptions import AIValidationError
 from llmediter.core.models import (
+    AIProviderConfig,
     ComponentData,
     PackageDimensions,
     PackageFamily,
+    PdfExtractionResult,
     PinInfo,
     PinSide,
     PinType,
@@ -203,3 +206,81 @@ class TestApplyCorrections:
         assert result.pins[1].side == PinSide.LEFT  # unchanged
         assert result.pins[2].side == PinSide.LEFT  # unchanged
         assert result.pins[3].side == PinSide.RIGHT  # unchanged
+
+
+class TestLoopRouting:
+    def test_merge_route_prefers_stop_on_missing_info(self):
+        decisions = [
+            {
+                "next_step": "step4_dimensions",
+                "confidence": 0.8,
+                "reason": "footprint mismatch",
+                "missing_information": [],
+            },
+            {
+                "next_step": "stop_missing_info",
+                "confidence": 0.6,
+                "reason": "looks okay",
+                "missing_information": ["dimension page is unreadable"],
+            },
+        ]
+        merged = GenerationPipeline._merge_route_decisions(
+            decisions=decisions,
+            review_issues=[],
+            pin_corrections=[],
+            dim_corrections=None,
+            critical_evidence_available=False,
+        )
+        assert merged["next_step"] == "stop_missing_info"
+
+    def test_merge_route_does_not_stop_on_weak_missing_when_evidence_available(self):
+        decisions = [
+            {
+                "next_step": "stop_missing_info",
+                "confidence": 0.7,
+                "reason": "quality is poor",
+                "missing_information": ["more precise land pattern would help"],
+            },
+        ]
+        merged = GenerationPipeline._merge_route_decisions(
+            decisions=decisions,
+            review_issues=[{"severity": "error", "target": "footprint"}],
+            pin_corrections=[],
+            dim_corrections=None,
+            critical_evidence_available=True,
+        )
+        assert merged["next_step"] == "step4_dimensions"
+
+    def test_merge_route_uses_pin_correction_heuristic(self):
+        merged = GenerationPipeline._merge_route_decisions(
+            decisions=[],
+            review_issues=[],
+            pin_corrections=[{"pin_number": "1", "correct_side": "top"}],
+            dim_corrections=None,
+            critical_evidence_available=False,
+        )
+        assert merged["next_step"] == "step5_pin_classification"
+
+    def test_merge_route_uses_footprint_error_heuristic(self):
+        merged = GenerationPipeline._merge_route_decisions(
+            decisions=[],
+            review_issues=[{"severity": "error", "target": "footprint"}],
+            pin_corrections=[],
+            dim_corrections=None,
+            critical_evidence_available=False,
+        )
+        assert merged["next_step"] == "step4_dimensions"
+
+
+class TestCriticalInfoStop:
+    def test_missing_critical_info_stops_pipeline(self):
+        pipeline = GenerationPipeline(AIProviderConfig(api_key="dummy"))
+        extraction = PdfExtractionResult(
+            full_text="short text",
+            pinout_pages=[],
+            dimension_pages=[],
+            page_images={},
+            total_pages=1,
+        )
+        with pytest.raises(AIValidationError):
+            pipeline._ensure_critical_data_available(extraction, checklist=[])

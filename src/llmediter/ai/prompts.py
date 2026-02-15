@@ -383,3 +383,34 @@ Output JSON format:
 
 IMPORTANT: Only include dimension_corrections if dimensions are CLEARLY wrong
 (e.g., silkscreen vastly larger/smaller than pads suggest). Set fields to null if no change needed."""
+
+SYSTEM_FLOW_ROUTER = """You are a strict workflow router for a KiCad auto-generation pipeline.
+You analyze a generated image plus review findings, then decide the BEST next step.
+Always respond with valid JSON."""
+
+USER_FLOW_ROUTER = """Decide which pipeline step should run next based on this generated image and findings.
+
+Possible next_step values:
+- "finalize": generation quality is acceptable, no major data re-extraction needed
+- "step5_pin_classification": symbol-side placement/type quality issue; re-run pin side/type logic
+- "step4_dimensions": footprint geometry/dimension quality issue; re-run dimension extraction
+- "step3_pinout": pin list/count/naming appears wrong; re-run pinout extraction
+- "stop_missing_info": required datasheet information is missing/ambiguous; STOP and ask user for better source
+
+Return JSON:
+{{
+  "next_step": "finalize|step5_pin_classification|step4_dimensions|step3_pinout|stop_missing_info",
+  "confidence": float (0.0-1.0),
+  "reason": "short reason",
+  "missing_information": ["list of required missing info, empty if none"]
+}}
+
+Context:
+- Target: {target}
+- Part number: {part_number}
+- Package: {package_type}
+- Findings:
+{findings}
+- Pin corrections detected: {pin_corrections}
+- Dimension corrections detected: {dim_corrections}
+"""

@@ -13,10 +13,12 @@ from pydantic import ValidationError
 from llmediter.ai.provider import AIProvider
 from llmediter.ai.prompts import (
     SYSTEM_DIMENSIONS,
+    SYSTEM_FLOW_ROUTER,
     SYSTEM_PIN_CLASSIFY,
     SYSTEM_PINOUT,
     SYSTEM_PINOUT_VISUAL,
     SYSTEM_REVIEW,
+    USER_FLOW_ROUTER,
     USER_DIMENSIONS,
     USER_PIN_CLASSIFY,
     USER_PINOUT,
@@ -43,6 +45,14 @@ MAX_RETRIES = 3
 
 
 TOTAL_STEPS = 9
+
+ROUTE_PRIORITY = {
+    "finalize": 0,
+    "step5_pin_classification": 1,
+    "step4_dimensions": 2,
+    "step3_pinout": 3,
+    "stop_missing_info": 4,
+}
 
 SYSTEM_PAGE_IDENTIFY = """You identify the most relevant pages in an IC datasheet.
 Given a list of pages with brief text, identify which pages contain:
@@ -201,6 +211,7 @@ class GenerationPipeline:
         checklist = self._check_data_completeness(extraction, text, tables_text)
         for item in checklist:
             self._report(f"  └ {item}", 2)
+        self._ensure_critical_data_available(extraction, checklist)
 
         # Step 3: AI pinout analysis (multimodal for BGA/WLP pinout diagrams)
         self._report(f"Step 3/{S}: Analyzing pinout with AI...", 2)
@@ -209,7 +220,13 @@ class GenerationPipeline:
             for p in extraction.pinout_pages
             if p in extraction.page_images
         ]
-        pinout_data = self._analyze_pinout(text, tables_text, pinout_images)
+        pinout_data = self._analyze_pinout(
+            text,
+            tables_text,
+            pinout_images,
+            pdf_path=extraction.pdf_path,
+            pinout_pages=extraction.pinout_pages,
+        )
         self._record_step_tokens("Pinout analysis")
         pin_count = len(pinout_data.get("pins", []))
         grid_info = ""
@@ -234,19 +251,9 @@ class GenerationPipeline:
         pins = self._build_pins(pinout_data)
         classify_context = text + "\n\n" + tables_text
 
-        # Get application circuit image for visual analysis (best for pin placement)
-        # Priority: application pages > pinout pages (application shows real circuit context)
-        classify_image: bytes | None = None
-        for p in extraction.application_pages:
-            if p in extraction.page_images:
-                classify_image = extraction.page_images[p]
-                self._report(f"  └ Using application circuit (page {p + 1}) for pin layout", 4)
-                break
-        if not classify_image:
-            for p in extraction.pinout_pages:
-                if p in extraction.page_images:
-                    classify_image = extraction.page_images[p]
-                    break
+        classify_image, classify_src = self._select_classification_image(extraction)
+        if classify_src:
+            self._report(f"  └ Using {classify_src} for pin layout", 4)
 
         classified_pins = self._classify_pins(pins, classify_context, classify_image)
         self._record_step_tokens("Pin classification")
@@ -254,7 +261,14 @@ class GenerationPipeline:
 
         # Step 6: Validate
         self._report(f"Step 6/{S}: Validating extracted data...", 5)
+        prev_err_count = len(self._progress.errors)
         self._validate(pinout_data, dim_data, classified_pins)
+        new_errors = self._progress.errors[prev_err_count:]
+        if new_errors:
+            raise AIValidationError(
+                "Critical validation failed",
+                errors=list(new_errors),
+            )
         self._report(f"Step 6/{S}: Validation complete", 6)
 
         # Step 7: Build ComponentData
@@ -489,6 +503,314 @@ class GenerationPipeline:
             pads=component.pads,
         )
 
+    def decide_next_step_from_generated_images(
+        self,
+        component: ComponentData,
+        review_issues: list[dict],
+        pin_corrections: list[dict],
+        dim_corrections: dict | None,
+        symbol_svg: str | None = None,
+        footprint_svg: str | None = None,
+        critical_evidence_available: bool = False,
+    ) -> dict:
+        """Use generated images + review findings to route the next processing step."""
+        findings = self._format_review_findings(review_issues)
+        decisions: list[dict] = []
+
+        sym_png = _svg_to_png(symbol_svg) if symbol_svg else None
+        if sym_png:
+            prompt = USER_FLOW_ROUTER.format(
+                target="symbol",
+                part_number=component.part_number,
+                package_type=component.package_type,
+                findings=findings,
+                pin_corrections=json.dumps(pin_corrections, ensure_ascii=True),
+                dim_corrections=json.dumps(dim_corrections or {}, ensure_ascii=True),
+            )
+            try:
+                result = self._provider.chat_json_with_image(
+                    SYSTEM_FLOW_ROUTER, prompt, sym_png
+                )
+                decisions.append(result)
+                self._record_step_tokens("Loop router (symbol)")
+            except AIProviderError as e:
+                logger.warning(f"Loop routing for symbol failed: {e}")
+
+        fp_png = _svg_to_png(footprint_svg) if footprint_svg else None
+        if fp_png:
+            prompt = USER_FLOW_ROUTER.format(
+                target="footprint",
+                part_number=component.part_number,
+                package_type=component.package_type,
+                findings=findings,
+                pin_corrections=json.dumps(pin_corrections, ensure_ascii=True),
+                dim_corrections=json.dumps(dim_corrections or {}, ensure_ascii=True),
+            )
+            try:
+                result = self._provider.chat_json_with_image(
+                    SYSTEM_FLOW_ROUTER, prompt, fp_png
+                )
+                decisions.append(result)
+                self._record_step_tokens("Loop router (footprint)")
+            except AIProviderError as e:
+                logger.warning(f"Loop routing for footprint failed: {e}")
+
+        merged = self._merge_route_decisions(
+            decisions=decisions,
+            review_issues=review_issues,
+            pin_corrections=pin_corrections,
+            dim_corrections=dim_corrections,
+            critical_evidence_available=critical_evidence_available,
+        )
+        self._report(
+            f"  └ Router decision: {merged['next_step']} ({merged.get('reason', '')})",
+            self._progress.completed_steps,
+        )
+        return merged
+
+    def continue_from_step(
+        self,
+        component: ComponentData,
+        extraction: PdfExtractionResult,
+        next_step: str,
+        pin_corrections: list[dict],
+        dim_corrections: dict | None,
+    ) -> ComponentData:
+        """Continue generation from a routed step after review."""
+        if next_step == "stop_missing_info":
+            details = []
+            if dim_corrections:
+                details.append("dimensions inconsistent")
+            if pin_corrections:
+                details.append("pin placement inconsistent")
+            raise AIValidationError(
+                "Router requested stop due to missing/ambiguous critical information",
+                errors=details or ["insufficient datasheet evidence"],
+            )
+
+        updated = self.apply_corrections(component, pin_corrections, dim_corrections)
+        if next_step == "finalize":
+            return updated
+
+        text = extraction.full_text[:15000]
+        tables_text = self._format_tables(extraction.tables)
+        classify_context = text + "\n\n" + tables_text
+        classify_image, classify_src = self._select_classification_image(extraction)
+        if classify_src:
+            self._report(f"  └ Re-run using {classify_src}", self._progress.completed_steps)
+
+        if next_step == "step5_pin_classification":
+            pins = self._classify_pins(updated.pins, classify_context, classify_image)
+            return self._rebuild_component(updated, pins=pins)
+
+        if next_step == "step4_dimensions":
+            dim_data = self._analyze_dimensions(
+                text,
+                extraction,
+                package_hint=updated.package_type,
+                pin_count_hint=len(updated.pins),
+            )
+            self._record_step_tokens("Loop dimensions")
+            dims = self._build_dimensions(dim_data)
+            prev_err_count = len(self._progress.errors)
+            self._validate({}, dim_data, updated.pins)
+            new_errors = self._progress.errors[prev_err_count:]
+            if new_errors:
+                raise AIValidationError(
+                    "Dimension loop failed validation",
+                    errors=list(new_errors),
+                )
+            pkg = dim_data.get("package_type") or updated.package_type
+            return self._rebuild_component(
+                updated,
+                dimensions=dims,
+                package_type=pkg,
+                package_family=_infer_package_family(pkg),
+            )
+
+        if next_step == "step3_pinout":
+            pinout_images = [
+                extraction.page_images[p]
+                for p in extraction.pinout_pages
+                if p in extraction.page_images
+            ]
+            pinout_data = self._analyze_pinout(
+                text,
+                tables_text,
+                pinout_images,
+                pdf_path=extraction.pdf_path,
+                pinout_pages=extraction.pinout_pages,
+            )
+            self._record_step_tokens("Loop pinout")
+            pins = self._build_pins(pinout_data)
+            pins = self._classify_pins(pins, classify_context, classify_image)
+            dim_data = self._analyze_dimensions(
+                text,
+                extraction,
+                package_hint=pinout_data.get("package_type", updated.package_type),
+                pin_count_hint=len(pins),
+            )
+            self._record_step_tokens("Loop dimensions after pinout")
+            prev_err_count = len(self._progress.errors)
+            self._validate(pinout_data, dim_data, pins)
+            new_errors = self._progress.errors[prev_err_count:]
+            if new_errors:
+                raise AIValidationError(
+                    "Pinout loop failed validation",
+                    errors=list(new_errors),
+                )
+            package_type = (
+                pinout_data.get("package_type")
+                or dim_data.get("package_type")
+                or updated.package_type
+            )
+            part_number = pinout_data.get("part_number") or updated.part_number
+            return self._rebuild_component(
+                updated,
+                part_number=part_number,
+                package_type=package_type,
+                package_family=_infer_package_family(package_type),
+                pins=pins,
+                dimensions=self._build_dimensions(dim_data),
+            )
+
+        # Unknown route: keep current result after direct corrections.
+        self._progress.warnings.append(f"Unknown route step '{next_step}', finalizing")
+        return updated
+
+    @staticmethod
+    def _merge_route_decisions(
+        decisions: list[dict],
+        review_issues: list[dict],
+        pin_corrections: list[dict],
+        dim_corrections: dict | None,
+        critical_evidence_available: bool = False,
+    ) -> dict:
+        """Merge router outputs and fallback heuristics into one next-step decision."""
+        selected = {
+            "next_step": "finalize",
+            "confidence": 0.0,
+            "reason": "No major issue detected",
+            "missing_information": [],
+        }
+        all_missing_information: list[str] = []
+        stop_votes = 0
+
+        for decision in decisions:
+            next_step = str(decision.get("next_step", "finalize"))
+            all_missing_information.extend(list(decision.get("missing_information", []) or []))
+            if next_step == "stop_missing_info":
+                stop_votes += 1
+            if next_step not in ROUTE_PRIORITY:
+                continue
+            if ROUTE_PRIORITY[next_step] > ROUTE_PRIORITY[selected["next_step"]]:
+                selected = {
+                    "next_step": next_step,
+                    "confidence": float(decision.get("confidence", 0.0) or 0.0),
+                    "reason": str(decision.get("reason", "")),
+                    "missing_information": list(
+                        decision.get("missing_information", []) or []
+                    ),
+                }
+
+        stop_allowed = (
+            stop_votes > 0
+            and all_missing_information
+            and (
+                not critical_evidence_available
+                or GenerationPipeline._has_primary_evidence_gap(all_missing_information)
+            )
+        )
+
+        # If stop request is not strongly supported, downgrade and continue.
+        if selected["next_step"] == "stop_missing_info" and not stop_allowed:
+            selected["next_step"] = "finalize"
+            selected["reason"] = "Stop request downgraded: evidence appears sufficient"
+
+        # Heuristic fallback if router was unavailable or too optimistic.
+        if selected["next_step"] == "finalize":
+            if pin_corrections:
+                selected["next_step"] = "step5_pin_classification"
+                selected["reason"] = "Pin correction needed"
+            elif dim_corrections:
+                selected["next_step"] = "step4_dimensions"
+                selected["reason"] = "Dimension correction needed"
+            else:
+                for issue in review_issues:
+                    severity = str(issue.get("severity", "info")).lower()
+                    target = str(issue.get("target", "")).lower()
+                    if severity != "error":
+                        continue
+                    if target == "symbol":
+                        selected["next_step"] = "step5_pin_classification"
+                        selected["reason"] = "Symbol has error-level issues"
+                        break
+                    if target == "footprint":
+                        selected["next_step"] = "step4_dimensions"
+                        selected["reason"] = "Footprint has error-level issues"
+                        break
+
+        if stop_allowed:
+            selected["next_step"] = "stop_missing_info"
+            selected["missing_information"] = all_missing_information
+
+        return selected
+
+    @staticmethod
+    def _has_primary_evidence_gap(missing_information: list[str]) -> bool:
+        """Whether missing-info hints indicate core datasheet evidence is unavailable."""
+        if not missing_information:
+            return False
+        text = " ".join(str(x).lower() for x in missing_information)
+        evidence_hints = (
+            "pinout page",
+            "pin configuration page",
+            "pin table",
+            "dimension page",
+            "mechanical drawing",
+            "package outline",
+            "datasheet page",
+            "no image",
+            "image missing",
+            "unreadable",
+            "illegible",
+            "cannot read",
+            "low resolution",
+        )
+        return any(hint in text for hint in evidence_hints)
+
+    @staticmethod
+    def _format_review_findings(review_issues: list[dict]) -> str:
+        if not review_issues:
+            return "- none"
+        lines: list[str] = []
+        for issue in review_issues[:20]:
+            sev = str(issue.get("severity", "info")).upper()
+            tgt = str(issue.get("target", "unknown"))
+            desc = str(issue.get("description", ""))
+            lines.append(f"- [{sev}] {tgt}: {desc}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _rebuild_component(
+        component: ComponentData,
+        part_number: str | None = None,
+        package_type: str | None = None,
+        package_family: PackageFamily | None = None,
+        pins: list[PinInfo] | None = None,
+        dimensions: PackageDimensions | None = None,
+    ) -> ComponentData:
+        return ComponentData(
+            part_number=part_number or component.part_number,
+            package_type=package_type or component.package_type,
+            package_family=package_family or component.package_family,
+            manufacturer=component.manufacturer,
+            description=component.description,
+            pins=pins if pins is not None else component.pins,
+            dimensions=dimensions or component.dimensions,
+            pads=component.pads,
+        )
+
     # Maximum pages per category to avoid sending too many images to AI
     _MAX_PINOUT_PAGES = 3
     _MAX_DIM_PAGES = 3
@@ -597,17 +919,34 @@ class GenerationPipeline:
             )
             self._record_step_tokens("Page identification (visual)")
 
-            # Use ONLY visually confirmed results (replace, not merge)
-            # Cap each category to prevent bloat
-            extraction.pinout_pages = [
+            # Prefer visually confirmed results. If a category is missed visually,
+            # fall back to text-screening candidates for that category.
+            visual_pinout = [
                 p for p in result.get("pinout_pages", []) if isinstance(p, int)
             ][:self._MAX_PINOUT_PAGES]
-            extraction.dimension_pages = [
+            visual_dim = [
                 p for p in result.get("dimension_pages", []) if isinstance(p, int)
             ][:self._MAX_DIM_PAGES]
-            extraction.application_pages = [
+            visual_app = [
                 p for p in result.get("application_pages", []) if isinstance(p, int)
             ][:self._MAX_APP_PAGES]
+
+            fallback_pinout = sorted(kw_pinout)[:self._MAX_PINOUT_PAGES]
+            fallback_dim = sorted(kw_dim)[:self._MAX_DIM_PAGES]
+            fallback_app = sorted(kw_app)[:self._MAX_APP_PAGES]
+
+            extraction.pinout_pages = visual_pinout or fallback_pinout
+            extraction.dimension_pages = visual_dim or fallback_dim
+            extraction.application_pages = visual_app or fallback_app
+
+            if not visual_pinout and fallback_pinout:
+                self._progress.warnings.append(
+                    "Visual page classifier missed pinout pages; using text candidates"
+                )
+            if not visual_dim and fallback_dim:
+                self._progress.warnings.append(
+                    "Visual page classifier missed dimension pages; using text candidates"
+                )
 
             self._report(
                 f"  └ Visually confirmed: pinout={extraction.pinout_pages}, "
@@ -724,8 +1063,44 @@ class GenerationPipeline:
 
         return checklist
 
+    def _ensure_critical_data_available(
+        self,
+        extraction: PdfExtractionResult,
+        checklist: list[str],
+    ) -> None:
+        """Fail fast when key datasheet information is missing."""
+        missing: list[str] = []
+
+        if not extraction.pinout_pages:
+            missing.append("pinout pages")
+        if not extraction.dimension_pages:
+            missing.append("dimension/mechanical pages")
+
+        has_pin_table = any(
+            any("pin" in h.lower() or "name" in h.lower() for h in t.headers)
+            for t in extraction.tables
+        )
+        has_pin_image = any(p in extraction.page_images for p in extraction.pinout_pages)
+        if not has_pin_table and not has_pin_image:
+            missing.append("pin table or pinout screenshot")
+
+        has_dim_image = any(p in extraction.page_images for p in extraction.dimension_pages)
+        if not has_dim_image:
+            missing.append("dimension screenshot")
+
+        if missing:
+            raise AIValidationError(
+                "Missing critical datasheet information; pipeline stopped",
+                errors=missing,
+            )
+
     def _analyze_pinout(
-        self, text: str, tables_text: str, pinout_images: list[bytes] | None = None
+        self,
+        text: str,
+        tables_text: str,
+        pinout_images: list[bytes] | None = None,
+        pdf_path: str = "",
+        pinout_pages: list[int] | None = None,
     ) -> dict:
         """Step 3: AI pinout analysis — multimodal if images available, else text-only.
 
@@ -774,6 +1149,28 @@ class GenerationPipeline:
             self._progress.warnings.append(
                 "Visual pinout analysis failed, falling back to text-only"
             )
+
+        # If full-page images failed, try clipped screenshots from the first pinout page
+        if pdf_path and pinout_pages:
+            clip_images = _render_page_clips(pdf_path, pinout_pages[0], clip_kind="pinout")
+            if clip_images:
+                self._report(
+                    f"  └ Retrying with {len(clip_images)} pinout screenshot clip(s)",
+                    self._progress.completed_steps,
+                )
+            prompt = USER_PINOUT_VISUAL.format(text=text[:8000], tables=tables_text)
+            for image_bytes in clip_images:
+                for attempt in range(MAX_RETRIES):
+                    try:
+                        result = self._provider.chat_json_with_image(
+                            SYSTEM_PINOUT_VISUAL, prompt, image_bytes
+                        )
+                        pins = result.get("pins", [])
+                        if len(pins) > 0:
+                            return result
+                    except (AIProviderError, AIValidationError):
+                        if attempt == MAX_RETRIES - 1:
+                            break
 
         # Text-only fallback
         prompt = USER_PINOUT.format(text=text, tables=tables_text)
@@ -859,6 +1256,32 @@ class GenerationPipeline:
                     if attempt == MAX_RETRIES - 1:
                         break  # Try next image
 
+        # If full-page analysis fails, retry with clipped screenshots on dimension pages
+        if extraction.pdf_path:
+            for page_num in extraction.dimension_pages[:2]:
+                clip_images = _render_page_clips(
+                    extraction.pdf_path,
+                    page_num,
+                    clip_kind="dimension",
+                )
+                if clip_images:
+                    self._report(
+                        f"  └ Retrying dimensions with {len(clip_images)} PDF clips "
+                        f"(page {page_num + 1})",
+                        self._progress.completed_steps,
+                    )
+                for image_bytes in clip_images:
+                    try:
+                        result = self._provider.chat_json_with_image(
+                            SYSTEM_DIMENSIONS, prompt, image_bytes
+                        )
+                        bw = result.get("body_width") or 0
+                        bh = result.get("body_height") or 0
+                        if bw > 0 and bh > 0:
+                            return result
+                    except AIProviderError:
+                        continue
+
         if candidate_pages:
             self._progress.warnings.append(
                 "Multimodal dimension analysis failed or returned zero, falling back to text-only"
@@ -876,6 +1299,18 @@ class GenerationPipeline:
                     ) from e
 
         return {}  # unreachable
+
+    def _select_classification_image(
+        self, extraction: PdfExtractionResult
+    ) -> tuple[bytes | None, str]:
+        """Pick the best available image for pin-side classification."""
+        for p in extraction.application_pages:
+            if p in extraction.page_images:
+                return extraction.page_images[p], f"application circuit (page {p + 1})"
+        for p in extraction.pinout_pages:
+            if p in extraction.page_images:
+                return extraction.page_images[p], f"pinout page {p + 1}"
+        return None, ""
 
     def _classify_pins(
         self,
@@ -1253,6 +1688,44 @@ def _render_page_montage(pdf_path: str, page_numbers: list[int]) -> bytes | None
     except Exception as e:
         logger.warning(f"Page montage rendering failed: {e}")
         return None
+
+
+def _render_page_clips(pdf_path: str, page_num: int, clip_kind: str = "dimension") -> list[bytes]:
+    """Render focused PDF screenshots (clips) from a page for multimodal retries."""
+    import fitz
+
+    clips: list[bytes] = []
+    try:
+        doc = fitz.open(pdf_path)
+        if page_num < 0 or page_num >= len(doc):
+            doc.close()
+            return clips
+        page = doc[page_num]
+        rect = page.rect
+        w = rect.width
+        h = rect.height
+
+        # Quadrants + center strip gives coverage while keeping each clip readable.
+        regions = [
+            fitz.Rect(0, 0, w * 0.55, h * 0.55),
+            fitz.Rect(w * 0.45, 0, w, h * 0.55),
+            fitz.Rect(0, h * 0.45, w * 0.55, h),
+            fitz.Rect(w * 0.45, h * 0.45, w, h),
+            fitz.Rect(w * 0.2, h * 0.2, w * 0.8, h * 0.8),
+        ]
+
+        if clip_kind == "pinout":
+            regions.insert(0, fitz.Rect(0, 0, w, h * 0.5))
+            regions.insert(1, fitz.Rect(0, h * 0.5, w, h))
+
+        for clip_rect in regions[:6]:
+            pix = page.get_pixmap(matrix=fitz.Matrix(2.2, 2.2), clip=clip_rect)
+            clips.append(pix.tobytes("png"))
+
+        doc.close()
+    except Exception as e:
+        logger.warning(f"Failed to render PDF clips for page {page_num}: {e}")
+    return clips
 
 
 def _svg_to_png(svg_content: str) -> bytes | None:

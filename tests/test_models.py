@@ -155,6 +155,7 @@ class TestAIProviderConfig:
         config = AIProviderConfig()
         assert config.provider_key == "openai"
         assert config.temperature == 0.1
+        assert config.max_loop_iterations == 2
 
     def test_custom_provider(self):
         config = AIProviderConfig(
@@ -162,8 +163,10 @@ class TestAIProviderConfig:
             api_key="test-key",
             base_url="http://localhost:8080/v1",
             model="local-model",
+            max_loop_iterations=4,
         )
         assert config.base_url == "http://localhost:8080/v1"
+        assert config.max_loop_iterations == 4
 
 
 class TestProviderPresets:
