@@ -43,7 +43,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("LLMediter - KiCad Auto Generator")
+        self.setWindowTitle("ai-datasheet-to-kicad - KiCad Auto Generator")
         self.setMinimumSize(1200, 800)
 
         self._pdf_panel = PdfPanel()
@@ -170,7 +170,7 @@ class MainWindow(QMainWindow):
         if component is None:
             return
 
-        self.setWindowTitle(f"LLMediter — {component.part_number}")
+        self.setWindowTitle(f"ai-datasheet-to-kicad — {component.part_number}")
         self._status_package.setText(f"{component.part_number} | {component.package_type}")
         self._current_component = component
         self._footprint_tuning = FootprintTuning()

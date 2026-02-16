@@ -26,7 +26,11 @@ from llmediter.ai.prompts import (
     USER_REVIEW_FOOTPRINT,
     USER_REVIEW_SYMBOL,
 )
-from llmediter.core.exceptions import AIProviderError, AIValidationError
+from llmediter.core.exceptions import (
+    AIProviderError,
+    AIValidationError,
+    GenerationCancelledError,
+)
 from llmediter.kicad.library_ref import get_reference_summary
 from llmediter.core.models import (
     AIProviderConfig,
@@ -42,6 +46,9 @@ from llmediter.core.models import (
 logger = logging.getLogger(__name__)
 
 MAX_RETRIES = 3
+PINOUT_CLIP_MAX_IMAGES = 3
+PINOUT_CLIP_RETRIES = 1
+PINOUT_CLIP_TIMEOUT_SECONDS = 45.0
 
 
 TOTAL_STEPS = 9
@@ -153,6 +160,16 @@ class GenerationPipeline:
         self._provider = AIProvider(ai_config)
         self._progress = PipelineProgress()
         self._on_progress = on_progress
+        self._cancel_requested = False
+
+    def request_cancel(self) -> None:
+        """Request cancellation of the current pipeline run."""
+        self._cancel_requested = True
+        self._provider.request_cancel()
+
+    def _check_cancelled(self) -> None:
+        if self._cancel_requested:
+            raise GenerationCancelledError("Generation cancelled by user")
 
     @property
     def progress(self) -> PipelineProgress:
@@ -160,6 +177,7 @@ class GenerationPipeline:
 
     def _report(self, step: str, completed: int) -> None:
         """Update progress and notify callback."""
+        self._check_cancelled()
         self._progress.current_step = step
         self._progress.completed_steps = completed
         if self._on_progress:
@@ -195,6 +213,7 @@ class GenerationPipeline:
         Stage 4 (Steps 8-9): Reserved for post-generation AI review
         """
         self._progress = PipelineProgress()
+        self._check_cancelled()
         S = TOTAL_STEPS
 
         # Step 1: Prepare text and tables
@@ -315,6 +334,7 @@ class GenerationPipeline:
         component: ComponentData,
         symbol_svg: str | None = None,
         footprint_svg: str | None = None,
+        extraction: PdfExtractionResult | None = None,
     ) -> tuple[list[dict], list[dict], dict | None]:
         """Steps 8-9: AI visual review of generated symbol and footprint SVGs.
 
@@ -343,6 +363,8 @@ class GenerationPipeline:
 
         pin_count = len(component.pins)
         pkg = component.package_type
+        symbol_ref, symbol_ref_src = self._select_symbol_review_reference(extraction)
+        footprint_ref, footprint_ref_src = self._select_footprint_review_reference(extraction)
 
         # Review symbol
         if sym_png:
@@ -352,8 +374,27 @@ class GenerationPipeline:
                     package_type=pkg,
                     pin_count=pin_count,
                 )
-                result = self._provider.chat_json_with_image(
-                    SYSTEM_REVIEW, prompt, sym_png
+                symbol_images = [sym_png]
+                symbol_labels = ["Generated symbol preview"]
+                if symbol_ref:
+                    prompt += (
+                        "\n\nTwo images are attached for comparison.\n"
+                        f"- Image 1: Datasheet reference ({symbol_ref_src})\n"
+                        "- Image 2: Generated symbol\n"
+                        "Use Image 1 as reference context, but still enforce IEEE/IEC "
+                        "readability and ERC-friendly pin semantics."
+                    )
+                    symbol_images = [symbol_ref, sym_png]
+                    symbol_labels = [f"Datasheet reference ({symbol_ref_src})", "Generated symbol"]
+                    self._report(
+                        f"  └ Symbol dual-image review: {symbol_ref_src} + generated",
+                        8,
+                    )
+                result = self._provider.chat_json_with_images(
+                    SYSTEM_REVIEW,
+                    prompt,
+                    symbol_images,
+                    image_labels=symbol_labels,
                 )
                 quality = result.get("overall_quality", "unknown")
                 self._report(
@@ -396,8 +437,30 @@ class GenerationPipeline:
                     package_type=pkg,
                     pin_count=pin_count,
                 )
-                result = self._provider.chat_json_with_image(
-                    SYSTEM_REVIEW, prompt, fp_png
+                footprint_images = [fp_png]
+                footprint_labels = ["Generated footprint preview"]
+                if footprint_ref:
+                    prompt += (
+                        "\n\nTwo images are attached for comparison.\n"
+                        f"- Image 1: Datasheet mechanical reference ({footprint_ref_src})\n"
+                        "- Image 2: Generated footprint\n"
+                        "Compare package proportion, pad array geometry, and pin-1 "
+                        "orientation against Image 1 while enforcing IPC checks."
+                    )
+                    footprint_images = [footprint_ref, fp_png]
+                    footprint_labels = [
+                        f"Datasheet mechanical reference ({footprint_ref_src})",
+                        "Generated footprint",
+                    ]
+                    self._report(
+                        f"  └ Footprint dual-image review: {footprint_ref_src} + generated",
+                        9,
+                    )
+                result = self._provider.chat_json_with_images(
+                    SYSTEM_REVIEW,
+                    prompt,
+                    footprint_images,
+                    image_labels=footprint_labels,
                 )
                 quality = result.get("overall_quality", "unknown")
                 self._report(
@@ -524,6 +587,7 @@ class GenerationPipeline:
         dim_corrections: dict | None,
         symbol_svg: str | None = None,
         footprint_svg: str | None = None,
+        extraction: PdfExtractionResult | None = None,
         critical_evidence_available: bool = False,
         precheck_score: float | None = None,
     ) -> dict:
@@ -531,6 +595,8 @@ class GenerationPipeline:
         findings = self._format_review_findings(review_issues)
         structured_text = self._format_structured_findings(structured_findings or [])
         decisions: list[dict] = []
+        symbol_ref, symbol_ref_src = self._select_symbol_review_reference(extraction)
+        footprint_ref, footprint_ref_src = self._select_footprint_review_reference(extraction)
 
         sym_png = _svg_to_png(symbol_svg) if symbol_svg else None
         if sym_png:
@@ -545,8 +611,22 @@ class GenerationPipeline:
                 dim_corrections=json.dumps(dim_corrections or {}, ensure_ascii=True),
             )
             try:
-                result = self._provider.chat_json_with_image(
-                    SYSTEM_FLOW_ROUTER, prompt, sym_png
+                router_images = [sym_png]
+                router_labels = ["Generated symbol"]
+                if symbol_ref:
+                    prompt += (
+                        "\n\nTwo images are attached.\n"
+                        f"- Image 1: Datasheet reference ({symbol_ref_src})\n"
+                        "- Image 2: Generated symbol\n"
+                        "Use both images when deciding whether missing-info stop is justified."
+                    )
+                    router_images = [symbol_ref, sym_png]
+                    router_labels = [f"Datasheet reference ({symbol_ref_src})", "Generated symbol"]
+                result = self._provider.chat_json_with_images(
+                    SYSTEM_FLOW_ROUTER,
+                    prompt,
+                    router_images,
+                    image_labels=router_labels,
                 )
                 decisions.append(result)
                 self._record_step_tokens("Loop router (symbol)")
@@ -566,8 +646,25 @@ class GenerationPipeline:
                 dim_corrections=json.dumps(dim_corrections or {}, ensure_ascii=True),
             )
             try:
-                result = self._provider.chat_json_with_image(
-                    SYSTEM_FLOW_ROUTER, prompt, fp_png
+                router_images = [fp_png]
+                router_labels = ["Generated footprint"]
+                if footprint_ref:
+                    prompt += (
+                        "\n\nTwo images are attached.\n"
+                        f"- Image 1: Datasheet mechanical reference ({footprint_ref_src})\n"
+                        "- Image 2: Generated footprint\n"
+                        "Use both images when deciding whether dimensions should be re-extracted."
+                    )
+                    router_images = [footprint_ref, fp_png]
+                    router_labels = [
+                        f"Datasheet mechanical reference ({footprint_ref_src})",
+                        "Generated footprint",
+                    ]
+                result = self._provider.chat_json_with_images(
+                    SYSTEM_FLOW_ROUTER,
+                    prompt,
+                    router_images,
+                    image_labels=router_labels,
                 )
                 decisions.append(result)
                 self._record_step_tokens("Loop router (footprint)")
@@ -1177,10 +1274,14 @@ class GenerationPipeline:
             )
             prompt = USER_PINOUT_VISUAL.format(text=text[:8000], tables=tables_text)
             for img_idx, image_bytes in enumerate(pinout_images[:2]):
+                self._check_cancelled()
                 for attempt in range(MAX_RETRIES):
+                    self._check_cancelled()
                     try:
                         result = self._provider.chat_json_with_image(
-                            SYSTEM_PINOUT_VISUAL, prompt, image_bytes
+                            SYSTEM_PINOUT_VISUAL,
+                            prompt,
+                            image_bytes,
                         )
                         pins = result.get("pins", [])
                         total = result.get("total_pins", len(pins))
@@ -1213,30 +1314,54 @@ class GenerationPipeline:
             )
 
         # If full-page images failed, try clipped screenshots from the first pinout page
+        clip_images: list[bytes] = []
         if pdf_path and pinout_pages:
+            self._check_cancelled()
             clip_images = _render_page_clips(pdf_path, pinout_pages[0], clip_kind="pinout")
+            clip_images = clip_images[:PINOUT_CLIP_MAX_IMAGES]
             if clip_images:
                 self._report(
                     f"  └ Retrying with {len(clip_images)} pinout screenshot clip(s)",
                     self._progress.completed_steps,
                 )
             prompt = USER_PINOUT_VISUAL.format(text=text[:8000], tables=tables_text)
-            for image_bytes in clip_images:
-                for attempt in range(MAX_RETRIES):
+            for clip_idx, image_bytes in enumerate(clip_images, start=1):
+                self._check_cancelled()
+                self._report(
+                    f"    · Pinout clip {clip_idx}/{len(clip_images)}",
+                    self._progress.completed_steps,
+                )
+                for attempt in range(PINOUT_CLIP_RETRIES):
+                    self._check_cancelled()
                     try:
                         result = self._provider.chat_json_with_image(
-                            SYSTEM_PINOUT_VISUAL, prompt, image_bytes
+                            SYSTEM_PINOUT_VISUAL,
+                            prompt,
+                            image_bytes,
+                            timeout_seconds=PINOUT_CLIP_TIMEOUT_SECONDS,
                         )
                         pins = result.get("pins", [])
                         if len(pins) > 0:
                             return result
-                    except (AIProviderError, AIValidationError):
-                        if attempt == MAX_RETRIES - 1:
+                    except (AIProviderError, AIValidationError) as e:
+                        logger.warning(
+                            "Visual pinout clip %s attempt %s failed: %s",
+                            clip_idx,
+                            attempt + 1,
+                            e,
+                        )
+                        if attempt == PINOUT_CLIP_RETRIES - 1:
                             break
+            if clip_images:
+                self._report(
+                    "  └ Pinout clip retries exhausted, using text-only extraction",
+                    self._progress.completed_steps,
+                )
 
         # Text-only fallback
         prompt = USER_PINOUT.format(text=text, tables=tables_text)
         for attempt in range(MAX_RETRIES):
+            self._check_cancelled()
             try:
                 result = self._provider.chat_json(SYSTEM_PINOUT, prompt)
                 pins = result.get("pins", [])
@@ -1299,8 +1424,10 @@ class GenerationPipeline:
 
         # Try multimodal with each candidate image (collect multiple candidates)
         for page_num in candidate_pages[:3]:
+            self._check_cancelled()
             image_bytes = extraction.page_images[page_num]
             for attempt in range(MAX_RETRIES):
+                self._check_cancelled()
                 try:
                     result = self._provider.chat_json_with_image(
                         SYSTEM_DIMENSIONS, prompt, image_bytes
@@ -1325,6 +1452,7 @@ class GenerationPipeline:
         # Retry with clipped screenshots on dimension pages to increase candidate diversity
         if extraction.pdf_path:
             for page_num in extraction.dimension_pages[:2]:
+                self._check_cancelled()
                 clip_images = _render_page_clips(
                     extraction.pdf_path,
                     page_num,
@@ -1337,6 +1465,7 @@ class GenerationPipeline:
                         self._progress.completed_steps,
                     )
                 for clip_idx, image_bytes in enumerate(clip_images[:3]):
+                    self._check_cancelled()
                     try:
                         result = self._provider.chat_json_with_image(
                             SYSTEM_DIMENSIONS, prompt, image_bytes
@@ -1354,6 +1483,7 @@ class GenerationPipeline:
 
         # Always include one text-only candidate for robustness
         for attempt in range(MAX_RETRIES):
+            self._check_cancelled()
             try:
                 result = self._provider.chat_json(SYSTEM_DIMENSIONS, prompt)
                 self._collect_dimension_candidate(
@@ -1548,6 +1678,33 @@ class GenerationPipeline:
         for p in extraction.pinout_pages:
             if p in extraction.page_images:
                 return extraction.page_images[p], f"pinout page {p + 1}"
+        return None, ""
+
+    @staticmethod
+    def _select_symbol_review_reference(
+        extraction: PdfExtractionResult | None,
+    ) -> tuple[bytes | None, str]:
+        """Pick the best datasheet image reference for symbol review/routing."""
+        if extraction is None:
+            return None, ""
+        for p in extraction.application_pages:
+            if p in extraction.page_images:
+                return extraction.page_images[p], f"application circuit page {p + 1}"
+        for p in extraction.pinout_pages:
+            if p in extraction.page_images:
+                return extraction.page_images[p], f"pinout page {p + 1}"
+        return None, ""
+
+    @staticmethod
+    def _select_footprint_review_reference(
+        extraction: PdfExtractionResult | None,
+    ) -> tuple[bytes | None, str]:
+        """Pick the best datasheet mechanical image for footprint review/routing."""
+        if extraction is None:
+            return None, ""
+        for p in extraction.dimension_pages:
+            if p in extraction.page_images:
+                return extraction.page_images[p], f"dimension page {p + 1}"
         return None, ""
 
     def _classify_pins(

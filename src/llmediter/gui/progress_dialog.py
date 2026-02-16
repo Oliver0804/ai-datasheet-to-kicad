@@ -9,6 +9,7 @@ import time
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
     QDialog,
+    QHBoxLayout,
     QLabel,
     QProgressBar,
     QPushButton,
@@ -18,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from llmediter.ai.pipeline import TOTAL_STEPS, GenerationPipeline
-from llmediter.core.exceptions import AIValidationError
+from llmediter.core.exceptions import AIValidationError, GenerationCancelledError
 from llmediter.core.models import ValidationIssue
 from llmediter.core.models import AIProviderConfig, ComponentData, PdfExtractionResult
 from llmediter.generators.footprint_gen import build_component_with_pads, generate_footprint
@@ -56,6 +57,18 @@ class GenerationWorker(QThread):
         self.total_tokens: int = 0
         self.total_prompt_tokens: int = 0
         self.total_completion_tokens: int = 0
+        self._stop_requested = False
+        self._pipeline: GenerationPipeline | None = None
+
+    def request_stop(self) -> None:
+        """Ask the worker to stop at the next safe checkpoint."""
+        self._stop_requested = True
+        if self._pipeline is not None:
+            self._pipeline.request_cancel()
+
+    def _raise_if_stop_requested(self) -> None:
+        if self._stop_requested:
+            raise GenerationCancelledError("Generation cancelled by user")
 
     def _on_pipeline_progress(self, step: str, completed: int) -> None:
         """Callback from pipeline — emits Qt signal to UI thread."""
@@ -88,11 +101,16 @@ class GenerationWorker(QThread):
 
     def run(self) -> None:
         start_ts = time.perf_counter()
+        pipeline: GenerationPipeline | None = None
         try:
+            self._raise_if_stop_requested()
             pipeline = GenerationPipeline(
                 self._ai_config,
                 on_progress=self._on_pipeline_progress,
             )
+            self._pipeline = pipeline
+            if self._stop_requested:
+                pipeline.request_cancel()
             # Steps 1-7: AI analysis
             component = pipeline.run(self._extraction)
 
@@ -103,6 +121,7 @@ class GenerationWorker(QThread):
             with tempfile.TemporaryDirectory() as tmpdir:
                 renderer = KicadRenderer()
                 for loop_idx in range(1, max_loops + 1):
+                    self._raise_if_stop_requested()
                     self.progress_updated.emit(
                         f"Loop {loop_idx}/{max_loops}: generating files for review...",
                         7,
@@ -170,6 +189,7 @@ class GenerationWorker(QThread):
                                 component,
                                 symbol_svg=sym_svg,
                                 footprint_svg=fp_svg,
+                                extraction=self._extraction,
                             )
                         )
                         all_review_issues.extend(review_issues)
@@ -193,6 +213,7 @@ class GenerationWorker(QThread):
                         dim_corrections=dim_corrections,
                         symbol_svg=sym_svg,
                         footprint_svg=fp_svg,
+                        extraction=self._extraction,
                         critical_evidence_available=critical_evidence_available,
                         precheck_score=fp_precheck_score,
                     )
@@ -272,9 +293,22 @@ class GenerationWorker(QThread):
             )
 
             self.finished.emit(component)
+        except GenerationCancelledError:
+            self.elapsed_seconds = time.perf_counter() - start_ts
+            if pipeline is not None:
+                self.total_tokens = pipeline.progress.total_tokens
+                self.total_prompt_tokens = pipeline.progress.total_prompt_tokens
+                self.total_completion_tokens = pipeline.progress.total_completion_tokens
+                completed = pipeline.progress.completed_steps
+            else:
+                completed = 0
+            self.progress_updated.emit("Generation cancelled by user.", completed)
+            self.finished.emit(None)
         except Exception as e:
             self.elapsed_seconds = time.perf_counter() - start_ts
             self.error.emit(str(e))
+        finally:
+            self._pipeline = None
 
 
 class ProgressDialog(QDialog):
@@ -295,6 +329,7 @@ class ProgressDialog(QDialog):
         self.setModal(True)
 
         self._result: ComponentData | None = None
+        self._stop_clicked = False
         self._setup_ui()
 
         self._worker = GenerationWorker(ai_config, extraction)
@@ -305,12 +340,15 @@ class ProgressDialog(QDialog):
     def start(self) -> None:
         """Start the generation pipeline."""
         self._close_btn.setEnabled(False)
+        self._stop_btn.setEnabled(True)
         self._worker.start()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         """Ensure worker thread is stopped before dialog is destroyed."""
         if self._worker.isRunning():
-            self._worker.wait()
+            self._on_stop()
+            event.ignore()
+            return
         super().closeEvent(event)
 
     @property
@@ -336,9 +374,27 @@ class ProgressDialog(QDialog):
         self._log.setStyleSheet("font-family: monospace; font-size: 12px;")
         layout.addWidget(self._log, stretch=1)
 
+        btn_row = QHBoxLayout()
+        self._stop_btn = QPushButton("Stop")
+        self._stop_btn.clicked.connect(self._on_stop)
+        btn_row.addWidget(self._stop_btn)
+        btn_row.addStretch()
+
         self._close_btn = QPushButton("Close")
         self._close_btn.clicked.connect(self.accept)
-        layout.addWidget(self._close_btn)
+        btn_row.addWidget(self._close_btn)
+        layout.addLayout(btn_row)
+
+    def _on_stop(self) -> None:
+        if self._stop_clicked:
+            return
+        if not self._worker.isRunning():
+            return
+        self._stop_clicked = True
+        self._stop_btn.setEnabled(False)
+        self._status_label.setText("Stopping...")
+        self._log.append("Stop requested. Waiting for current step to finish...")
+        self._worker.request_stop()
 
     def _on_progress(self, step_name: str, completed: int) -> None:
         self._status_label.setText(step_name)
@@ -348,6 +404,15 @@ class ProgressDialog(QDialog):
     def _on_finished(self, component: ComponentData | None) -> None:
         self._worker.wait()  # Ensure QThread is fully stopped before proceeding
         self._result = component
+        self._stop_btn.setEnabled(False)
+        self._close_btn.setEnabled(True)
+
+        if component is None:
+            self._status_label.setText("Generation stopped.")
+            self._log.append("\nStopped by user.")
+            self.generation_complete.emit(component)
+            return
+
         self._progress_bar.setValue(TOTAL_STEPS)
         elapsed = self._worker.elapsed_seconds
         total_tokens = self._worker.total_tokens
@@ -364,11 +429,11 @@ class ProgressDialog(QDialog):
         else:
             self._status_label.setText(f"Generation complete! ({elapsed:.1f}s)")
             self._log.append(f"\nDone! Elapsed: {elapsed:.1f}s")
-        self._close_btn.setEnabled(True)
         self.generation_complete.emit(component)
 
     def _on_error(self, error_msg: str) -> None:
         self._worker.wait()  # Ensure QThread is fully stopped
+        self._stop_btn.setEnabled(False)
         self._status_label.setText("Error occurred!")
         self._status_label.setStyleSheet("font-weight: bold; font-size: 13px; color: red;")
         self._log.append(f"\nERROR: {error_msg}")

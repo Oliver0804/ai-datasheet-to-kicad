@@ -3,7 +3,7 @@
 import pytest
 
 from llmediter.ai.pipeline import GenerationPipeline, _infer_package_family, _rule_based_side
-from llmediter.core.exceptions import AIValidationError
+from llmediter.core.exceptions import AIValidationError, GenerationCancelledError
 from llmediter.core.models import (
     AIProviderConfig,
     ComponentData,
@@ -345,3 +345,127 @@ class TestStructuredRouting:
             critical_evidence_available=True,
         )
         assert merged["next_step"] == "step5_pin_classification"
+
+
+class TestReviewReferenceSelection:
+    def test_symbol_reference_prefers_application_then_pinout(self):
+        extraction = PdfExtractionResult(
+            full_text="",
+            application_pages=[10],
+            pinout_pages=[2],
+            page_images={2: b"pinout", 10: b"app"},
+            total_pages=20,
+        )
+        image, src = GenerationPipeline._select_symbol_review_reference(extraction)
+        assert image == b"app"
+        assert src == "application circuit page 11"
+
+    def test_symbol_reference_falls_back_to_pinout(self):
+        extraction = PdfExtractionResult(
+            full_text="",
+            application_pages=[10],
+            pinout_pages=[2],
+            page_images={2: b"pinout"},
+            total_pages=20,
+        )
+        image, src = GenerationPipeline._select_symbol_review_reference(extraction)
+        assert image == b"pinout"
+        assert src == "pinout page 3"
+
+    def test_footprint_reference_prefers_dimension(self):
+        extraction = PdfExtractionResult(
+            full_text="",
+            dimension_pages=[30, 40],
+            page_images={40: b"dim40", 30: b"dim30"},
+            total_pages=50,
+        )
+        image, src = GenerationPipeline._select_footprint_review_reference(extraction)
+        assert image == b"dim30"
+        assert src == "dimension page 31"
+
+
+class _SpyProvider:
+    def __init__(self) -> None:
+        self.last_usage = type("Usage", (), {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        })()
+        self.total_usage = type("Usage", (), {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        })()
+        self.calls: list[dict] = []
+
+    def chat_json_with_images(
+        self,
+        system_prompt: str,
+        user_text: str,
+        images: list[bytes],
+        image_labels: list[str] | None = None,
+    ) -> dict:
+        self.calls.append({
+            "system_prompt": system_prompt,
+            "user_text": user_text,
+            "image_count": len(images),
+            "image_labels": image_labels or [],
+        })
+        if "schematic symbol" in user_text:
+            return {
+                "overall_quality": "acceptable",
+                "issues": [],
+                "suggestions": [],
+                "pin_corrections": [],
+            }
+        return {
+            "overall_quality": "acceptable",
+            "issues": [],
+            "suggestions": [],
+            "dimension_corrections": {
+                "body_width": None,
+                "body_height": None,
+                "reason": None,
+            },
+        }
+
+
+class TestDualImageReview:
+    def test_review_uses_datasheet_and_generated_images(self, monkeypatch):
+        pipeline = GenerationPipeline(AIProviderConfig(api_key="dummy"))
+        pipeline._provider = _SpyProvider()
+        monkeypatch.setattr("llmediter.ai.pipeline._svg_to_png", lambda _svg: b"generated")
+
+        component = ComponentData(
+            part_number="TEST",
+            package_type="QFN-8",
+            package_family=PackageFamily.QFN,
+            pins=[PinInfo(number="1", name="VDD", pin_type=PinType.POWER_IN)],
+            dimensions=PackageDimensions(body_width=3.0, body_height=3.0, lead_count=8),
+        )
+        extraction = PdfExtractionResult(
+            full_text="",
+            application_pages=[4],
+            dimension_pages=[8],
+            page_images={4: b"app_ref", 8: b"dim_ref"},
+            total_pages=10,
+        )
+
+        pipeline.review_generated_files(
+            component,
+            symbol_svg="<svg/>",
+            footprint_svg="<svg/>",
+            extraction=extraction,
+        )
+
+        assert len(pipeline._provider.calls) == 2
+        assert pipeline._provider.calls[0]["image_count"] == 2
+        assert pipeline._provider.calls[1]["image_count"] == 2
+
+
+class TestCancellation:
+    def test_pipeline_cancel_flag_raises(self):
+        pipeline = GenerationPipeline(AIProviderConfig(api_key="dummy"))
+        pipeline.request_cancel()
+        with pytest.raises(GenerationCancelledError):
+            pipeline._check_cancelled()

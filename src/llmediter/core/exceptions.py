@@ -1,8 +1,8 @@
-"""Custom exceptions for LLMediter."""
+"""Custom exceptions for ai-datasheet-to-kicad."""
 
 
 class LLMediterError(Exception):
-    """Base exception for all LLMediter errors."""
+    """Base exception for all ai-datasheet-to-kicad errors."""
 
 
 class PdfExtractionError(LLMediterError):
@@ -35,3 +35,7 @@ class DfmValidationError(LLMediterError):
     def __init__(self, message: str, violations: list[str] | None = None):
         super().__init__(message)
         self.violations = violations or []
+
+
+class GenerationCancelledError(LLMediterError):
+    """Generation was cancelled by user request."""

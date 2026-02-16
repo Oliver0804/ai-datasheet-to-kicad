@@ -9,7 +9,7 @@ from llmediter.gui.main_window import MainWindow
 
 def main() -> None:
     app = QApplication(sys.argv)
-    app.setApplicationName("LLMediter")
+    app.setApplicationName("ai-datasheet-to-kicad")
     app.setApplicationVersion("0.1.0")
 
     window = MainWindow()

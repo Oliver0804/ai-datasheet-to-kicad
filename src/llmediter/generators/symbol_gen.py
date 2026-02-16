@@ -11,7 +11,7 @@ from llmediter.generators.templates import format_symbol
 def generate_symbol(
     component: ComponentData,
     output_dir: str,
-    lib_name: str = "LLMediter",
+    lib_name: str = "ai-datasheet-to-kicad",
 ) -> str:
     """Generate a .kicad_sym file. Returns the output file path."""
     content = format_symbol(

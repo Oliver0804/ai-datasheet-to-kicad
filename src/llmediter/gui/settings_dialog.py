@@ -26,7 +26,8 @@ from llmediter.core.models import AIProviderConfig, PROVIDER_PRESETS
 
 logger = logging.getLogger(__name__)
 
-_SETTINGS_FILE = Path.home() / ".llmediter" / "settings.json"
+_SETTINGS_FILE = Path.home() / ".ai-datasheet-to-kicad" / "settings.json"
+_LEGACY_SETTINGS_FILE = Path.home() / ".llmediter" / "settings.json"
 
 
 class _FetchModelsWorker(QThread):
@@ -310,12 +311,15 @@ class SettingsDialog(QDialog):
 
 def _load_settings() -> AIProviderConfig:
     """Load settings from disk."""
-    if _SETTINGS_FILE.exists():
+    candidates = [_SETTINGS_FILE, _LEGACY_SETTINGS_FILE]
+    for settings_file in candidates:
+        if not settings_file.exists():
+            continue
         try:
-            data = json.loads(_SETTINGS_FILE.read_text(encoding="utf-8"))
+            data = json.loads(settings_file.read_text(encoding="utf-8"))
             return AIProviderConfig(**data)
         except (json.JSONDecodeError, Exception):
-            pass
+            continue
     return AIProviderConfig()
 
 

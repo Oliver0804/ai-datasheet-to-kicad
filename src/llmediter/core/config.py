@@ -12,7 +12,7 @@ class AppConfig(BaseSettings):
 
     kicad_cli_path: str = "kicad-cli"
     output_dir: str = "./output"
-    temp_dir: str = "/tmp/llmediter"
+    temp_dir: str = "/tmp/ai-datasheet-to-kicad"
 
     ai_provider: str = "openai"
     openai_api_key: str = ""
